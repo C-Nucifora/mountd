@@ -32,7 +32,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
+            return home.join(rest.trim_start_matches('/'));
         }
     }
     PathBuf::from(path)
@@ -545,15 +545,30 @@ pub async fn unmount(mountpoint: &str, force: bool) -> Result<()> {
 pub async fn unmount_owned(mountpoint: &str, force: bool, lease: OperationLease) -> Result<()> {
     let mp = normalize_mountpoint(mountpoint);
     let mp = mp.to_string_lossy().to_string();
-    if crate::mtab::find_by_mountpoint(&crate::mtab::list().context("reading mount table")?, &mp)
-        .is_none()
-    {
-        bail!("not mounted at {mp}");
-    }
-    let mut ladder = unmount_ladder(&mp, force);
+    let entries = crate::mtab::list().context("reading mount table")?;
+    let expected =
+        crate::mtab::unique_mount(&entries, &mp)?.context("not mounted at requested path")?;
+    unmount_entry(expected, force, lease).await
+}
+
+pub(crate) async fn unmount_entry(
+    expected: &crate::mtab::MountEntry,
+    force: bool,
+    lease: OperationLease,
+) -> Result<()> {
+    let mp = &expected.on;
+    let mut ladder = unmount_ladder(mp, force);
 
     let mut last_err = None;
     for argv in ladder.drain(..) {
+        // A failed helper can still have detached the original share. Never
+        // escalate against a replacement that arrived between commands.
+        let entries = crate::mtab::list().context("reading mount table")?;
+        match crate::mtab::unique_mount(&entries, mp)? {
+            None => return Ok(()),
+            Some(entry) if entry == expected => {}
+            Some(_) => bail!("volume changed at {mp}"),
+        }
         match run(&argv, UNMOUNT_STEP_TIMEOUT, lease.clone()).await {
             Ok(()) => return Ok(()),
             Err(e) if e.is::<CleanupPending>() => return Err(e),

@@ -218,10 +218,32 @@ pub fn daemon_path(current_exe: &std::path::Path) -> Result<PathBuf> {
     Ok(daemon)
 }
 
+fn lock_install() -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = plist_path().with_extension("lock");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "another process is changing the LaunchAgent"
+    );
+    Ok(lock)
+}
+
 /// Write the plist for the sibling mountd binary and bootstrap it.
 pub async fn install() -> Result<()> {
     let exe = std::env::current_exe().context("locating current binary")?;
     let daemon = daemon_path(&exe)?;
+    let _lock = lock_install()?;
     let path = plist_path();
     let args = if path.try_exists()? {
         let out = command_output(
@@ -251,9 +273,6 @@ pub async fn install() -> Result<()> {
         &log_path().to_string_lossy(),
         &args,
     );
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
     if let Some(dir) = log_path().parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
@@ -312,9 +331,10 @@ pub async fn install() -> Result<()> {
 }
 
 pub async fn uninstall() -> Result<()> {
+    let _lock = lock_install()?;
     bootout().await?;
     let path = plist_path();
-    if path.exists() {
+    if path.try_exists()? {
         tokio::fs::remove_file(&path).await?;
     }
     Ok(())
