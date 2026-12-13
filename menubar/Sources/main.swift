@@ -8,6 +8,74 @@
 
 import AppKit
 import Foundation
+import Darwin
+
+/// Bounded child execution. Nonblocking reads avoid workers stranded on pipes
+/// inherited by grandchildren, and SIGKILL handles a child that ignores SIGTERM.
+func runCommand(_ executable: String, args: [String], timeout: TimeInterval) -> (Data?, String?) {
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: executable)
+  proc.arguments = args
+  let output = Pipe()
+  let errors = Pipe()
+  proc.standardOutput = output
+  proc.standardError = errors
+  defer {
+    try? output.fileHandleForReading.close()
+    try? errors.fileHandleForReading.close()
+    try? output.fileHandleForWriting.close()
+    try? errors.fileHandleForWriting.close()
+  }
+  for pipe in [output, errors] {
+    let fd = pipe.fileHandleForReading.fileDescriptor
+    guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else {
+      return (nil, "could not configure mountctl output")
+    }
+  }
+  do {
+    try proc.run()
+  } catch {
+    return (nil, error.localizedDescription)
+  }
+  // A parent write handle would prevent EOF after the child exits.
+  try? output.fileHandleForWriting.close()
+  try? errors.fileHandleForWriting.close()
+  let deadline = DispatchTime.now() + timeout
+  var stdout = Data()
+  var stderr = Data()
+  var readFailed = false
+  func drain(_ pipe: Pipe, into data: inout Data) {
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    // Check the deadline while draining a continuously writable pipe.
+    while DispatchTime.now() < deadline {
+      let n = Darwin.read(pipe.fileHandleForReading.fileDescriptor, &buffer, buffer.count)
+      if n > 0 {
+        data.append(contentsOf: buffer.prefix(n))
+      } else {
+        if n < 0 && errno != EAGAIN && errno != EINTR { readFailed = true }
+        return
+      }
+    }
+  }
+  while true {
+    drain(output, into: &stdout)
+    drain(errors, into: &stderr)
+    if readFailed || DispatchTime.now() >= deadline {
+      if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+      return (nil, readFailed ? "could not read mountctl output" : "mountctl timed out after \(Int(timeout))s")
+    }
+    if !proc.isRunning { break }
+    Thread.sleep(forTimeInterval: 0.01)
+  }
+  // Collect bytes written between the last read and process termination.
+  drain(output, into: &stdout)
+  drain(errors, into: &stderr)
+  if DispatchTime.now() >= deadline { return (nil, "mountctl timed out after \(Int(timeout))s") }
+  if readFailed { return (nil, "could not read mountctl output") }
+  if proc.terminationStatus == 0 { return (stdout, nil) }
+  let message = String(data: stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+  return (nil, message?.isEmpty == false ? message : "mountctl exited \(proc.terminationStatus)")
+}
 
 struct MountStatus: Codable, Equatable {
   let name: String
@@ -57,6 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   /// does not rebuild the items under the user's cursor.
   var menuIsOpen = false
   var pendingRebuild = false
+  var refreshGeneration: UInt = 0
+  var appliedGeneration: UInt = 0
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -98,71 +168,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     _ args: [String], timeout: TimeInterval = 20,
     completion: @escaping (Data?, String?) -> Void
   ) {
-    guard let ctl = mountctlPath() else {
-      completion(nil, "mountctl not found (install with `cargo install --path .`)")
-      return
-    }
     DispatchQueue.global(qos: .userInitiated).async {
-      let proc = Process()
-      proc.executableURL = URL(fileURLWithPath: ctl)
-      proc.arguments = args
-      let outPipe = Pipe()
-      let errPipe = Pipe()
-      proc.standardOutput = outPipe
-      proc.standardError = errPipe
-
-      // Drain both pipes concurrently: reading one to EOF before the other can
-      // deadlock if the child fills the pipe buffer on the one we ignore.
-      var outData = Data()
-      var errData = Data()
-      let drain = DispatchGroup()
-      for (pipe, sink) in [(outPipe, { outData = $0 }), (errPipe, { errData = $0 })] {
-        drain.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-          sink(pipe.fileHandleForReading.readDataToEndOfFile())
-          drain.leave()
+      guard let ctl = mountctlPath() else {
+        DispatchQueue.main.async {
+          completion(nil, "mountctl not found (install with `cargo install --path .`)")
         }
-      }
-
-      do {
-        try proc.run()
-      } catch {
-        DispatchQueue.main.async { completion(nil, error.localizedDescription) }
         return
       }
-
-      let deadline = DispatchTime.now() + timeout
-      let timedOut = DispatchQueue.global(qos: .userInitiated)
-      var killed = false
-      let watchdog = DispatchWorkItem {
-        if proc.isRunning {
-          killed = true
-          proc.terminate()
-        }
-      }
-      timedOut.asyncAfter(deadline: deadline, execute: watchdog)
-
-      proc.waitUntilExit()
-      watchdog.cancel()
-      _ = drain.wait(timeout: .now() + 2)
-
-      DispatchQueue.main.async {
-        if killed {
-          completion(nil, "mountctl timed out after \(Int(timeout))s")
-        } else if proc.terminationStatus == 0 {
-          completion(outData, nil)
-        } else {
-          let msg = String(data: errData, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-          completion(nil, msg?.isEmpty == false ? msg : "mountctl exited \(proc.terminationStatus)")
-        }
-      }
+      let result = runCommand(ctl, args: args, timeout: timeout)
+      DispatchQueue.main.async { completion(result.0, result.1) }
     }
   }
 
   func refresh() {
+    refreshGeneration &+= 1
+    let generation = refreshGeneration
     runMountctl(["status", "--json"]) { [weak self] data, error in
-      guard let self else { return }
+      guard let self, generation > self.appliedGeneration else { return }
+      self.appliedGeneration = generation
       let newStatuses: [MountStatus]
       let newError: String?
       if let data, let parsed = try? JSONDecoder().decode([MountStatus].self, from: data) {
@@ -191,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   func action(_ args: [String]) {
-    runMountctl(args) { [weak self] _, error in
+    runMountctl(args, timeout: 120) { [weak self] _, error in
       if let error {
         let alert = NSAlert()
         alert.messageText = "mountd"
@@ -210,8 +233,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   func setIcon(symbol: String, description: String) {
     let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+      ?? NSImage(systemSymbolName: "externaldrive", accessibilityDescription: description)
     image?.isTemplate = true
     statusItem.button?.image = image
+    statusItem.button?.setAccessibilityLabel(description)
+    statusItem.button?.toolTip = description
   }
 
   func updateIcon() {
@@ -257,21 +283,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let item = NSMenuItem(
         title: "\(glyph(for: s)) \(s.name) — \(s.state)",
         action: nil, keyEquivalent: "")
+      item.setAccessibilityLabel("\(s.name): \(s.state)")
       let sub = NSMenu()
       let mounted = s.kind == "mounted" || s.kind == "suspect"
-      if mounted {
+      if s.kind == "migrating" || s.kind == "recovering" {
+        sub.addItem(disabled("Operation in progress"))
+      } else if mounted {
         sub.addItem(
           closureItem("Reveal in Finder") { [weak self] in
             self?.reveal(s)
           })
         sub.addItem(
           closureItem("Unmount") { [weak self] in
-            self?.action(["unmount", s.name])
+            self?.action(["unmount", "--", s.name])
           })
       } else {
         sub.addItem(
           closureItem("Mount Now") { [weak self] in
-            self?.action(["mount", s.name])
+            self?.action(["mount", "--", s.name])
           })
       }
       if let via = s.mounted_via {
@@ -310,9 +339,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   /// client takes to give up, freezing the status item and then Finder.
   func reveal(_ status: MountStatus) {
     let path = expandTilde(status.mountpoint)
-    DispatchQueue.global(qos: .userInitiated).async {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
-      DispatchQueue.main.async { [weak self] in self?.refresh() }
+      DispatchQueue.main.async { [weak self] in
+        self?.refresh()
+      }
     }
   }
 

@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -99,33 +98,32 @@ async fn main() -> Result<()> {
                 }
             };
 
-            let sleep_budget = Duration::from_secs(cfg.defaults.sleep_unmount_budget_secs);
+            // Acquire the socket before starting anything that can modify a volume.
+            let socket = ipc::socket_path();
+            let (listener, lock) = ipc::bind_socket(&socket).await?;
+            let _ownership = lock.try_clone()?;
             let eng = engine::Engine::new(path, cfg);
-
-            let ipc_engine = eng.clone();
-            tokio::spawn(async move {
-                if let Err(e) = ipc::serve(ipc_engine, ipc::socket_path()).await {
-                    tracing::error!("ipc server exited: {e:#}");
-                }
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let server = ipc::serve_bound_until(eng.clone(), listener, lock, async {
+                let _ = stopped.await;
             });
-
-            let watch_engine = eng.clone();
-            tokio::spawn(watcher::run(watch_engine));
-
-            let power_rx = power::watch(sleep_budget);
-
-            let run_engine = eng.clone();
-            tokio::select! {
-                _ = run_engine.run(Some(power_rx)) => {}
+            tokio::pin!(server);
+            let monitor = tokio::spawn(watcher::run(eng.clone()));
+            let power = power::watch_shared(eng.sleep_budget());
+            let result = tokio::select! {
+                result = &mut server => result.context("IPC server exited"),
+                _ = eng.clone().run(Some(power)) => anyhow::bail!("reconciler exited"),
                 _ = shutdown_signal() => {
                     info!("shutting down");
+                    eng.begin_shutdown();
+                    let _ = stop.send(());
+                    server.await
                 }
-            }
-            // The socket is replaced on the next start anyway, but leaving a
-            // live-looking socket behind makes `mountctl` hang on connect
-            // instead of saying the daemon is not running.
-            let _ = std::fs::remove_file(ipc::socket_path());
-            Ok(())
+            };
+            monitor.abort();
+            let _ = monitor.await;
+            let _ = std::fs::remove_file(socket);
+            result
         }
     }
 }

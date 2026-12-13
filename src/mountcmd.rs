@@ -30,7 +30,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
+            return home.join(rest.trim_start_matches('/'));
         }
     }
     PathBuf::from(path)
@@ -187,12 +187,16 @@ async fn run(argv: &[String], deadline: Duration) -> Result<()> {
             .output(),
     )
     .await
-    .with_context(|| format!("`{}` timed out", argv.join(" ")))?
+    .with_context(|| format!("`{}` timed out", argv[0]))?
     .with_context(|| format!("failed to spawn `{}`", argv[0]))?;
     if !out.status.success() {
+        // SMB stderr can contain fragments of a decoded URL.
+        if argv[0] == "/sbin/mount_smbfs" {
+            bail!("mount_smbfs failed ({})", out.status);
+        }
         bail!(
             "`{}` failed ({}): {}",
-            argv.join(" "),
+            argv[0],
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         );
@@ -218,16 +222,44 @@ fn redact(msg: &str, password: Option<&str>) -> String {
 /// mount on one mountpoint takes two unmounts to clear and confuses every
 /// subsequent reconcile.
 pub async fn mount(spec: &MountSpec, address: &str, password: Option<&str>) -> Result<()> {
+    let mp = prepare_mountpoint(spec).await?;
+    mount_prepared(spec, address, &mp, password).await
+}
+
+pub(crate) async fn prepare_mountpoint(spec: &MountSpec) -> Result<String> {
     let mp = normalize_mountpoint(&spec.mountpoint);
-    let mp_str = mp.to_string_lossy().to_string();
-
-    if crate::mtab::find_by_mountpoint(&crate::mtab::list(), &mp_str).is_some() {
-        bail!("already mounted at {mp_str}");
-    }
-
+    let path = mp.to_str().context("mountpoint is not valid UTF-8")?;
+    check_target(path)?;
     ensure_mountpoint(&mp).await?;
+    Ok(path.to_owned())
+}
 
-    let argv = mount_argv(spec, address, &mp_str, password)?;
+fn check_target(path: &str) -> Result<()> {
+    let entries = crate::mtab::try_list()?;
+    if entries.iter().any(|entry| {
+        entry
+            .on
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(path.trim_end_matches('/'))
+    }) {
+        bail!("already mounted at {path}");
+    }
+    if entries.iter().any(|entry| {
+        matches!(entry.fstype.as_str(), "smbfs" | "nfs") && Path::new(path).starts_with(&entry.on)
+    }) {
+        bail!("mountpoint is inside a network volume");
+    }
+    Ok(())
+}
+
+pub(crate) async fn mount_prepared(
+    spec: &MountSpec,
+    address: &str,
+    path: &str,
+    password: Option<&str>,
+) -> Result<()> {
+    check_target(path)?;
+    let argv = mount_argv(spec, address, path, password)?;
     run(&argv, MOUNT_TIMEOUT)
         .await
         .map_err(|e| anyhow::anyhow!("{}", redact(&format!("{e:#}"), password)))
@@ -237,7 +269,19 @@ pub async fn mount(spec: &MountSpec, address: &str, password: Option<&str>) -> R
 /// path when it already exists, which blocks if a stale mount covers it.
 async fn ensure_mountpoint(mp: &Path) -> Result<()> {
     let owned = mp.to_path_buf();
-    match tokio::time::timeout(MKDIR_TIMEOUT, tokio::fs::create_dir_all(&owned)).await {
+    let prepare = async {
+        if let Ok(meta) = tokio::fs::symlink_metadata(&owned).await {
+            if meta.is_symlink() {
+                return Err(std::io::Error::other("mountpoint is a symlink"));
+            }
+        }
+        tokio::fs::create_dir_all(&owned).await?;
+        if tokio::fs::symlink_metadata(&owned).await?.is_symlink() {
+            return Err(std::io::Error::other("mountpoint became a symlink"));
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(MKDIR_TIMEOUT, prepare).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e).with_context(|| format!("creating mountpoint {}", mp.display())),
         Err(_) => bail!("mountpoint {} is unresponsive (stale mount?)", mp.display()),
@@ -251,10 +295,26 @@ async fn ensure_mountpoint(mp: &Path) -> Result<()> {
 pub async fn unmount(mountpoint: &str, force: bool) -> Result<()> {
     let mp = normalize_mountpoint(mountpoint);
     let mp = mp.to_string_lossy().to_string();
-    let mut ladder = unmount_ladder(&mp, force);
+    let entries = crate::mtab::try_list()?;
+    let expected =
+        crate::mtab::unique_mount(&entries, &mp)?.context("umount: no volume at mountpoint")?;
+    unmount_entry(expected, force).await
+}
+
+pub(crate) async fn unmount_entry(expected: &crate::mtab::MountEntry, force: bool) -> Result<()> {
+    let mp = &expected.on;
+    let mut ladder = unmount_ladder(mp, force);
 
     let mut last_err = None;
     for argv in ladder.drain(..) {
+        // A failed helper can still have detached the original share. Never
+        // escalate against a replacement that arrived between commands.
+        let entries = crate::mtab::try_list()?;
+        match crate::mtab::unique_mount(&entries, mp)? {
+            None => return Ok(()),
+            Some(entry) if entry == expected => {}
+            Some(_) => bail!("volume changed at {mp}"),
+        }
         match run(&argv, UNMOUNT_STEP_TIMEOUT).await {
             Ok(()) => return Ok(()),
             Err(e) => last_err = Some(e),

@@ -116,6 +116,11 @@ Semantics:
 - `deps` / `requires` decide when an attempt may *start*.
 - Endpoint order plus the probe gate decide *how*. The gate defaults to the
   protocol's service port (`tcp:445` for SMB, `tcp:2049` for NFS).
+- When a path is occupied, mountd checks the filesystem type, server and
+  share or export against the config. It leaves a different or stacked
+  volume alone and reports the conflict in `status` and `explain`. Use the
+  server spelling macOS reports. A DNS alias and its IP address count as
+  different servers unless both appear in the endpoint list.
 - `mountctl reload` re-validates before swapping: a bad file is reported and
   the running config is kept. Removing a mount from the config drops the
   daemon's state for it but leaves any existing volume mounted — the config
@@ -146,10 +151,10 @@ mount succeeds as nobody and nothing anywhere says so. `mountctl status`
 names the reason (no Keychain item, prompt not answered, read denied). Set
 `policy.allow_passwordless` if you genuinely want anonymous mounts.
 
-Trade-off to know about: the password is visible to local `ps` for the
-lifetime of the mount attempt — bounded at 15 seconds, not merely "during
-the syscall" — and again on each retry. It is never written to disk, and is
-redacted from logs and error messages in both its encoded and raw forms.
+The SMB password is visible in local `ps` output while the mount helper
+runs. Each attempt has a 15-second timeout. The daemon omits the SMB
+command arguments and helper output from errors because both can contain
+credentials.
 
 One macOS quirk worth knowing: `security -w` returns the password
 hex-encoded whenever it contains anything outside printable ASCII (an
@@ -222,7 +227,13 @@ launchd's `PATH` is just `/usr/bin:/bin`.
 
 ### IPC protocol
 
-One newline-delimited JSON request per connection, one JSON response back.
+Both peers check that they run as the same user. A second daemon exits
+before it can replace the control socket or start managing mounts.
+
+Send one newline-terminated JSON request per connection. The daemon returns
+one newline-terminated JSON response. The 10-second socket timeout applies
+to reading and writing. A command can continue after a client disconnects.
+If the client times out, check `mountctl status` before retrying.
 Requests are tagged by `cmd`; anything else gets `{"ok":false,"error":…}`.
 
 ```sh

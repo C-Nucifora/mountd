@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,11 @@ pub struct MountStatus {
 }
 
 pub struct Engine {
+    // An exclusive reload waits for all effects without blocking status.
+    lifecycle: Arc<RwLock<()>>,
+    sleeping: AtomicBool,
+    stopping: AtomicBool,
+    sleep_budget: Arc<AtomicU64>,
     config_path: PathBuf,
     cfg: RwLock<Config>,
     runtime: Mutex<BTreeMap<String, MountRuntime>>,
@@ -80,6 +86,10 @@ impl Engine {
 
     pub fn with_ops(config_path: PathBuf, cfg: Config, ops: Arc<dyn Ops>) -> Arc<Self> {
         Arc::new(Engine {
+            lifecycle: Arc::new(RwLock::new(())),
+            sleeping: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            sleep_budget: Arc::new(AtomicU64::new(cfg.defaults.sleep_unmount_budget_secs)),
             config_path,
             cfg: RwLock::new(cfg),
             runtime: Mutex::new(BTreeMap::new()),
@@ -90,24 +100,33 @@ impl Engine {
         })
     }
 
+    pub fn sleep_budget(&self) -> Arc<AtomicU64> {
+        self.sleep_budget.clone()
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    fn active(&self) -> bool {
+        !self.stopping.load(Ordering::Acquire) && !self.sleeping.load(Ordering::Acquire)
+    }
+
     pub async fn reload(&self) -> Result<()> {
+        let _reload = self.lifecycle.write().await;
         let text = tokio::fs::read_to_string(&self.config_path)
             .await
             .with_context(|| format!("reading {}", self.config_path.display()))?;
         let new = Config::from_toml_str(&text)?;
-        let names: Vec<String> = new.mounts.iter().map(|m| m.name.clone()).collect();
-        *self.cfg.write().await = new;
-
-        // Drop runtime state for mounts the config no longer describes, and
-        // let a reload clear a manual unmount: editing the config is an
-        // explicit statement of intent.
+        // A reused name may now refer to a different path or endpoint list.
+        let mut cfg = self.cfg.write().await;
         let mut rt = self.runtime.lock().await;
-        rt.retain(|name, _| names.contains(name));
-        for entry in rt.values_mut() {
-            entry.user_suppressed = false;
-            entry.clear_backoff();
-        }
+        self.sleep_budget
+            .store(new.defaults.sleep_unmount_budget_secs, Ordering::Release);
+        *cfg = new;
+        rt.clear();
         drop(rt);
+        drop(cfg);
 
         info!("config reloaded from {}", self.config_path.display());
         self.hint.notify_one();
@@ -136,6 +155,8 @@ impl Engine {
     /// Force an immediate attempt for one mount, ignoring `when` conditions
     /// (but still honoring endpoint eligibility and probe gates).
     pub async fn force_mount(&self, name: &str) -> Result<()> {
+        let _lifecycle = self.lifecycle.read().await;
+        anyhow::ensure!(self.active(), "daemon is sleeping or stopping");
         let cfg = self.cfg.read().await;
         let spec = cfg
             .mount(name)
@@ -144,19 +165,26 @@ impl Engine {
         let defaults = cfg.defaults.clone();
         drop(cfg);
 
-        let mountpoint = self.mountpoint_of(&spec);
-        if crate::mtab::find_by_mountpoint(&self.ops.list_mounts(), &mountpoint).is_some() {
-            // Nothing to do, and attempting anyway would stack a second mount
-            // or fail confusingly after a pointless Keychain read.
-            return Ok(());
+        let _claim = self
+            .claim(name)
+            .await
+            .context("mount operation already in flight")?;
+        let existing = self.current_volume(&spec)?;
+        {
+            let mut rt = self.runtime.lock().await;
+            let entry = rt.entry(name.to_owned()).or_default();
+            entry.user_suppressed = false;
+            entry.clear_backoff();
+            if let Some(volume) = existing {
+                entry.note_mounted(
+                    volume
+                        .configured_address(&spec)
+                        .context("unexpected volume")?,
+                );
+                return Ok(());
+            }
         }
-
-        if !self.claim(name).await {
-            anyhow::bail!("an attempt for `{name}` is already in flight");
-        }
-        let result = self.force_mount_inner(&spec, &defaults).await;
-        self.release(name).await;
-        result
+        self.force_mount_inner(&spec, &defaults).await
     }
 
     async fn force_mount_inner(&self, spec: &MountSpec, defaults: &Defaults) -> Result<()> {
@@ -169,7 +197,7 @@ impl Engine {
             .await
             .context("no endpoint passed its reachability probe")?;
         let address = spec.endpoints[picked].address.clone();
-        self.attempt_mount(spec, &address).await?;
+        self.attempt_mount(spec, &address, true).await?;
 
         let mut rt = self.runtime.lock().await;
         rt.entry(spec.name.clone())
@@ -179,6 +207,8 @@ impl Engine {
     }
 
     pub async fn force_unmount(&self, name: &str) -> Result<()> {
+        let _lifecycle = self.lifecycle.read().await;
+        anyhow::ensure!(self.active(), "daemon is sleeping or stopping");
         let cfg = self.cfg.read().await;
         let spec = cfg
             .mount(name)
@@ -186,18 +216,50 @@ impl Engine {
             .clone();
         drop(cfg);
 
-        // A user asking for an unmount may force: they are present and can
-        // see what breaks, unlike the reconciler acting on a stale sample.
-        self.ops.unmount(self.mountpoint_of(&spec), true).await?;
-
+        let _claim = self
+            .claim(name)
+            .await
+            .context("mount operation already in flight")?;
+        if let Some(volume) = self.current_volume(&spec)? {
+            self.ops.unmount_entry(volume, true).await?;
+        }
         let mut rt = self.runtime.lock().await;
         let entry = rt.entry(name.to_string()).or_default();
-        entry.mounted_via = None;
-        entry.health_failures = 0;
-        // Remember the user's intent: without this the next pass, up to a poll
-        // interval away, simply mounts it straight back.
+        entry.reset_evidence();
+        entry.clear_backoff();
+        entry.last_error = None;
         entry.user_suppressed = true;
+        // Require an observed false sample before the next true sample
+        // can undo this command, even before the first scheduled pass.
+        entry.when_held = true;
         entry.state = MountState::Unmounted { manual: true };
+        Ok(())
+    }
+
+    fn current_volume(&self, spec: &MountSpec) -> Result<Option<MountEntry>> {
+        let path = self.mountpoint_of(spec);
+        let entries = self.ops.try_list_mounts().context("reading mount table")?;
+        let volume = crate::mtab::unique_mount(&entries, &path)?;
+        if let Some(entry) = volume {
+            anyhow::ensure!(
+                entry.configured_address(spec).is_some(),
+                "a different volume occupies {path}"
+            );
+        }
+        Ok(volume.cloned())
+    }
+
+    async fn detach(&self, spec: &MountSpec, force: bool) -> Result<()> {
+        if let Some(entry) = self.current_volume(spec)? {
+            let rt = self.runtime.lock().await;
+            let via = rt.get(&spec.name).and_then(|e| e.mounted_via.as_deref());
+            anyhow::ensure!(
+                via == entry.configured_address(spec),
+                "mounted endpoint changed"
+            );
+            drop(rt);
+            self.ops.unmount_entry(entry, force).await?;
+        }
         Ok(())
     }
 
@@ -213,23 +275,17 @@ impl Engine {
         move |address, port, timeout| ops.probe(address, port, timeout)
     }
 
-    /// Claim the right to act on a mount. Returns false when another task is
-    /// already mid-attempt for it.
-    async fn claim(&self, name: &str) -> bool {
-        let mut rt = self.runtime.lock().await;
-        let entry = rt.entry(name.to_string()).or_default();
-        if entry.attempting {
-            return false;
-        }
-        entry.attempting = true;
-        true
-    }
-
-    async fn release(&self, name: &str) {
-        let mut rt = self.runtime.lock().await;
-        if let Some(entry) = rt.get_mut(name) {
-            entry.attempting = false;
-        }
+    /// Cancellation and early returns release the per-mount lock.
+    async fn claim(&self, name: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = self
+            .runtime
+            .lock()
+            .await
+            .entry(name.to_owned())
+            .or_default()
+            .operation
+            .clone();
+        lock.try_lock_owned().ok()
     }
 
     async fn eval_ctx(&self) -> EvalCtx {
@@ -239,13 +295,16 @@ impl Engine {
         // long as a wedged dep check takes.
         let cfg = self.cfg.read().await.clone();
 
-        let snapshot = fingerprint::gather().await;
-        let matched_networks = snapshot.matched_networks(&cfg);
         let deps_up = deps::check_all(&cfg).await;
+        let snapshot = self.ops.network_snapshot().await;
+        let matched_networks = snapshot.matched_networks(&cfg);
 
         // A changed snapshot is itself a reason to reconcile sooner.
         let mut last = self.last_snapshot.lock().await;
         if last.as_ref().is_some_and(|prev| *prev != snapshot) {
+            for entry in self.runtime.lock().await.values_mut() {
+                entry.clear_backoff();
+            }
             self.hint.notify_one();
         }
         *last = Some(snapshot);
@@ -269,12 +328,18 @@ impl Engine {
     /// before sleep would otherwise hold off a remount for its full backoff
     /// of *awake* time.
     pub async fn note_wake(&self, settle: Duration) {
-        *self.settle_until.lock().await = Some(Instant::now() + settle);
+        let _wake = self.lifecycle.write().await;
+        self.sleeping.store(false, Ordering::Release);
+        *self.settle_until.lock().await = Instant::now().checked_add(settle);
         let mut rt = self.runtime.lock().await;
         for entry in rt.values_mut() {
             entry.clear_backoff();
             entry.gone_since = None;
             entry.last_health_check = None;
+            entry.health_failures = 0;
+            entry.migrate_target = None;
+            entry.migrate_streak = 0;
+            entry.last_wol_at = None;
         }
         drop(rt);
         self.hint.notify_one();
@@ -282,46 +347,35 @@ impl Engine {
 
     /// One full reconcile pass over every configured mount, all concurrently.
     pub async fn reconcile_once(self: &Arc<Self>) {
+        let guard = Arc::new(self.lifecycle.clone().read_owned().await);
+        if !self.active() {
+            return;
+        }
         let cfg = self.cfg.read().await.clone();
         let ctx = Arc::new(self.eval_ctx().await);
-        let entries = Arc::new(self.ops.list_mounts());
-        let defaults = Arc::new(cfg.defaults.clone());
+        let defaults = Arc::new(cfg.defaults);
         let settling = self.is_settling().await;
-
-        let mut tasks = Vec::with_capacity(cfg.mounts.len());
+        let mut tasks = tokio::task::JoinSet::new();
         for spec in cfg.mounts {
             let engine = self.clone();
             let ctx = ctx.clone();
-            let entries = entries.clone();
             let defaults = defaults.clone();
-            tasks.push(tokio::spawn(async move {
+            let lifecycle = guard.clone();
+            tasks.spawn(async move {
+                let _lifecycle = lifecycle;
+                let Some(_claim) = engine.claim(&spec.name).await else {
+                    return;
+                };
                 engine
-                    .reconcile_mount(spec, ctx, defaults, entries, settling)
+                    .reconcile_mount_inner(&spec, &ctx, &defaults, settling)
                     .await;
-            }));
+            });
         }
-        for t in tasks {
-            // A panic in one mount's task must not take down the pass.
-            if let Err(e) = t.await {
+        while let Some(result) = tasks.join_next().await {
+            if let Err(e) = result {
                 warn!("reconcile task failed: {e}");
             }
         }
-    }
-
-    async fn reconcile_mount(
-        self: Arc<Self>,
-        spec: MountSpec,
-        ctx: Arc<EvalCtx>,
-        defaults: Arc<Defaults>,
-        entries: Arc<Vec<MountEntry>>,
-        settling: bool,
-    ) {
-        if !self.claim(&spec.name).await {
-            return; // an attempt is already in flight
-        }
-        self.reconcile_mount_inner(&spec, &ctx, &defaults, &entries, settling)
-            .await;
-        self.release(&spec.name).await;
     }
 
     async fn reconcile_mount_inner(
@@ -329,12 +383,21 @@ impl Engine {
         spec: &MountSpec,
         ctx: &EvalCtx,
         defaults: &Defaults,
-        entries: &[MountEntry],
         settling: bool,
     ) {
-        let mountpoint = self.mountpoint_of(spec);
-        let entry_now = crate::mtab::find_by_mountpoint(entries, &mountpoint);
+        let entry_now = match self.current_volume(spec) {
+            Ok(entry) => entry,
+            Err(error) => {
+                let mut rt = self.runtime.lock().await;
+                let e = rt.entry(spec.name.clone()).or_default();
+                e.reset_evidence();
+                e.last_error = Some(format!("{error:#}"));
+                e.state = MountState::Error { retry_secs: 0 };
+                return;
+            }
+        };
         let mounted = entry_now.is_some();
+        let via = entry_now.as_ref().and_then(|m| m.configured_address(spec));
         let should = ctx.when_holds(&spec.when);
         let world = ctx.fingerprint();
 
@@ -345,31 +408,29 @@ impl Engine {
 
             // A false -> true edge on `when` means the world moved; an earlier
             // manual unmount and any backoff no longer describe the situation.
-            if should && !e.when_held {
+            if !settling && should && !e.when_held {
                 e.user_suppressed = false;
                 e.clear_backoff();
             }
-            e.when_held = should;
+            if !settling {
+                e.when_held = should;
+            }
 
-            if should {
+            if via != e.mounted_via.as_deref() {
+                e.reset_evidence();
+                e.mounted_via = via.map(str::to_owned);
+            }
+            if should || settling || !mounted {
                 e.gone_since = None;
             } else if e.gone_since.is_none() {
                 e.gone_since = Some(Instant::now());
             }
-
-            // The backoff was earned under a different world; discard it.
+            if !should || settling {
+                e.migrate_target = None;
+                e.migrate_streak = 0;
+            }
             if e.backoff_key.is_some_and(|k| k != world) {
                 e.clear_backoff();
-            }
-
-            if !mounted {
-                e.health_failures = 0;
-                if !matches!(e.state, MountState::Unmounted { manual: true }) {
-                    e.mounted_via = None;
-                }
-            } else if e.mounted_via.is_none() {
-                // Adopted from the mount table (Finder, or a restart).
-                e.mounted_via = entry_now.and_then(|m| crate::mtab::source_address(&m.from));
             }
 
             let retry_due = e.next_retry_at.is_none_or(|at| Instant::now() >= at);
@@ -377,13 +438,13 @@ impl Engine {
         };
 
         // --- liveness probe of the endpoint we are actually mounted via ---
-        if mounted && should {
+        if mounted && should && !settling {
             self.health_check(spec, defaults, mounted_via.as_deref())
                 .await;
         }
 
         // --- is a higher-priority endpoint available? ---
-        let migrate_to = if mounted && should && spec.policy.migrate {
+        let migrate_to = if mounted && should && !settling && spec.policy.migrate {
             self.migration_target(spec, ctx, defaults, mounted_via.as_deref())
                 .await
         } else {
@@ -404,6 +465,9 @@ impl Engine {
             }
         };
 
+        if !self.active() {
+            return;
+        }
         match reconcile::decide(spec, ctx, &view) {
             Decision::Keep => self.set_kept_state(spec, mounted_via).await,
             Decision::Idle => self.set_idle_state(spec, mounted, mounted_via).await,
@@ -449,7 +513,13 @@ impl Engine {
         }
 
         let crate::config::Probe::Tcp(port) = spec.effective_probe();
-        let timeout = Duration::from_millis(defaults.probe_timeout_ms);
+        let timeout = Duration::from_millis(
+            spec.endpoints
+                .iter()
+                .find(|ep| ep.address == address)
+                .and_then(|ep| ep.probe_timeout_ms)
+                .unwrap_or(defaults.probe_timeout_ms),
+        );
         let up = self.ops.probe(address.to_string(), port, timeout).await;
 
         let mut rt = self.runtime.lock().await;
@@ -565,6 +635,7 @@ impl Engine {
     async fn set_idle_state(&self, spec: &MountSpec, mounted: bool, via: Option<String>) {
         let mut rt = self.runtime.lock().await;
         let e = rt.entry(spec.name.clone()).or_default();
+        e.last_error = None;
         if mounted {
             e.state = MountState::MountedPinned { via: via.clone() };
             e.mounted_via = via;
@@ -576,14 +647,11 @@ impl Engine {
 
     async fn do_policy_unmount(&self, spec: &MountSpec, force: bool) {
         info!(mount = %spec.name, force, "conditions gone, unmounting");
-        let mountpoint = self.mountpoint_of(spec);
-        match self.ops.unmount(mountpoint, force).await {
+        match self.detach(spec, force).await {
             Ok(()) => {
                 let mut rt = self.runtime.lock().await;
                 let e = rt.entry(spec.name.clone()).or_default();
-                e.mounted_via = None;
-                e.gone_since = None;
-                e.health_failures = 0;
+                e.reset_evidence();
                 e.state = MountState::UnmountedConditionsGone;
                 e.last_error = None;
             }
@@ -614,19 +682,23 @@ impl Engine {
 
         // Forcing is right here and only here: the probe has failed repeatedly,
         // so the server is gone and a polite unmount would just hang.
-        let mountpoint = self.mountpoint_of(spec);
-        if let Err(e) = self.ops.unmount(mountpoint, true).await {
+        if let Err(e) = self.detach(spec, true).await {
             warn!(mount = %spec.name, error = %e, "could not unmount the dead share");
             let mut rt = self.runtime.lock().await;
-            rt.entry(spec.name.clone()).or_default().last_error = Some(e.to_string());
+            let entry = rt.entry(spec.name.clone()).or_default();
+            entry.last_error = Some(e.to_string());
+            entry.last_health_check = None;
+            entry.state = MountState::Suspect {
+                via: via.unwrap_or_default(),
+                failures: entry.health_failures,
+            };
             return;
         }
 
         {
             let mut rt = self.runtime.lock().await;
             let e = rt.entry(spec.name.clone()).or_default();
-            e.health_failures = 0;
-            e.mounted_via = None;
+            e.reset_evidence();
         }
 
         self.do_attempt(spec, ctx, defaults, ctx.fingerprint())
@@ -652,15 +724,14 @@ impl Engine {
         )
         .await;
 
-        let mountpoint = self.mountpoint_of(spec);
-        if let Err(e) = self.ops.unmount(mountpoint, false).await {
+        if let Err(e) = self.detach(spec, false).await {
             info!(mount = %spec.name, error = %e, "share is busy; staying put");
             self.reset_migration(spec).await;
             self.set_kept_state(spec, Some(from)).await;
             return;
         }
 
-        match self.attempt_mount(spec, &to).await {
+        match self.attempt_mount(spec, &to, false).await {
             Ok(()) => {
                 let mut rt = self.runtime.lock().await;
                 rt.entry(spec.name.clone()).or_default().note_mounted(&to);
@@ -674,6 +745,7 @@ impl Engine {
                 entry.mounted_via = None;
                 entry.migrate_target = None;
                 entry.migrate_streak = 0;
+                entry.state = MountState::Error { retry_secs: 0 };
             }
         }
     }
@@ -701,7 +773,7 @@ impl Engine {
 
         let address = spec.endpoints[idx].address.clone();
         info!(mount = %spec.name, %address, "probe passed, mounting");
-        match self.attempt_mount(spec, &address).await {
+        match self.attempt_mount(spec, &address, false).await {
             Ok(()) => {
                 info!(mount = %spec.name, %address, "mounted");
                 let mut rt = self.runtime.lock().await;
@@ -772,7 +844,7 @@ impl Engine {
     /// Mount with credentials: for SMB mounts with a username, fetch the
     /// password from the Keychain first (item server = `keychain_server` or the
     /// endpoint address).
-    async fn attempt_mount(&self, spec: &MountSpec, address: &str) -> Result<()> {
+    async fn attempt_mount(&self, spec: &MountSpec, address: &str, forced: bool) -> Result<()> {
         let password = match (&spec.protocol, &spec.username) {
             (Protocol::Smb, Some(user)) => {
                 let server = spec.keychain_server.as_deref().unwrap_or(address);
@@ -803,8 +875,31 @@ impl Engine {
             }
             _ => None,
         };
+        anyhow::ensure!(self.active(), "daemon is sleeping or stopping");
+        let path = self.ops.prepare_mount(spec.clone()).await?;
+        if path.is_some() || spec.username.is_some() || spec.policy.migrate {
+            // Credentials, filesystem preparation and migration can take long
+            // enough for both the network and the selected server to change.
+            let ctx = self.eval_ctx().await;
+            anyhow::ensure!(
+                forced || ctx.when_holds(&spec.when),
+                "mount conditions changed"
+            );
+            let timeout = self.cfg.read().await.defaults.probe_timeout_ms;
+            let candidate = reconcile::candidates(spec, &ctx, timeout)
+                .into_iter()
+                .find(|ep| ep.address == address)
+                .context("endpoint no longer eligible")?;
+            anyhow::ensure!(
+                self.ops
+                    .probe(candidate.address, candidate.port, candidate.timeout)
+                    .await,
+                "endpoint failed final reachability probe"
+            );
+        }
+        anyhow::ensure!(self.active(), "daemon is sleeping or stopping");
         self.ops
-            .mount(spec.clone(), address.to_string(), password)
+            .mount_prepared(spec.clone(), address.to_string(), password, path)
             .await
     }
 
@@ -816,8 +911,12 @@ impl Engine {
             cfg.mount(n)
                 .with_context(|| format!("no mount named `{n}`"))?;
         }
-        let ctx = self.eval_ctx().await;
-        let entries = self.ops.list_mounts();
+        let deps_up = deps::check_all(&cfg).await;
+        let snapshot = self.ops.network_snapshot().await;
+        let ctx = EvalCtx {
+            matched_networks: snapshot.matched_networks(&cfg),
+            deps_up,
+        };
         let settling = self.is_settling().await;
         let mut out = Vec::new();
 
@@ -826,8 +925,20 @@ impl Engine {
             .iter()
             .filter(|m| name.is_none_or(|n| m.name == n))
         {
-            let mountpoint = self.mountpoint_of(spec);
-            let mounted = crate::mtab::find_by_mountpoint(&entries, &mountpoint).is_some();
+            let volume = match self.current_volume(spec) {
+                Ok(volume) => volume,
+                Err(error) => {
+                    let mut ex = reconcile::explain(spec, &ctx, &MountView::default());
+                    ex.decision = "Blocked".into();
+                    ex.state = format!("error ({error:#})");
+                    out.push(ex);
+                    continue;
+                }
+            };
+            let mounted = volume.is_some();
+            let via = volume
+                .as_ref()
+                .and_then(|entry| entry.configured_address(spec));
             let rt = {
                 let runtime = self.runtime.lock().await;
                 runtime.get(&spec.name).cloned().unwrap_or_default()
@@ -844,13 +955,18 @@ impl Engine {
 
             let mut ex = reconcile::explain(spec, &ctx, &view);
             ex.state = rt.state.to_string();
-            let cands = reconcile::candidates(spec, &ctx, cfg.defaults.probe_timeout_ms);
-            for c in &cands {
-                let up = self.ops.probe(c.address.clone(), c.port, c.timeout).await;
-                if let Some(ep) = ex.endpoints.get_mut(c.index) {
-                    ep.reachable = Some(up);
-                    ep.current = rt.mounted_via.as_deref() == Some(c.address.as_str());
-                }
+            for ep in &mut ex.endpoints {
+                ep.current = via == Some(ep.address.as_str());
+            }
+            let mut probes = tokio::task::JoinSet::new();
+            for c in reconcile::candidates(spec, &ctx, cfg.defaults.probe_timeout_ms) {
+                let ops = self.ops.clone();
+                probes
+                    .spawn(async move { (c.index, ops.probe(c.address, c.port, c.timeout).await) });
+            }
+            while let Some(result) = probes.join_next().await {
+                let (index, up) = result?;
+                ex.endpoints[index].reachable = Some(up);
             }
             out.push(ex);
         }
@@ -861,35 +977,47 @@ impl Engine {
     /// machine is about to suspend, and forcing an unmount out from under an
     /// in-flight write is exactly the data loss this is meant to prevent.
     pub async fn unmount_for_sleep(&self) {
-        let cfg = self.cfg.read().await.clone();
-        let entries = self.ops.list_mounts();
-
-        let mut tasks = Vec::new();
-        for spec in cfg.mounts {
-            if !spec.policy.unmount_before_sleep {
-                continue;
-            }
-            let mountpoint = self.mountpoint_of(&spec);
-            if crate::mtab::find_by_mountpoint(&entries, &mountpoint).is_none() {
-                continue;
-            }
-            let ops = self.ops.clone();
-            let name = spec.name.clone();
-            tasks.push(tokio::spawn(async move {
-                match ops.unmount(mountpoint, false).await {
-                    Ok(()) => info!(mount = %name, "unmounted before sleep"),
-                    Err(e) => warn!(mount = %name, error = %e, "pre-sleep unmount failed"),
+        self.sleeping.store(true, Ordering::Release);
+        let budget = Duration::from_secs(self.cfg.read().await.defaults.sleep_unmount_budget_secs);
+        let work = async {
+            let guard = Arc::new(self.lifecycle.clone().write_owned().await);
+            let mut tasks = tokio::task::JoinSet::new();
+            for spec in self.cfg.read().await.mounts.iter() {
+                if !spec.policy.unmount_before_sleep {
+                    continue;
                 }
-            }));
-        }
-        for t in tasks {
-            let _ = t.await;
-        }
-
-        let mut rt = self.runtime.lock().await;
-        for entry in rt.values_mut() {
-            entry.mounted_via = None;
-            entry.health_failures = 0;
+                let volume = match self.current_volume(spec) {
+                    Ok(Some(volume)) => volume,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        warn!(mount = %spec.name, error = %e, "skipping pre-sleep unmount");
+                        continue;
+                    }
+                };
+                let ops = self.ops.clone();
+                let name = spec.name.clone();
+                let lifecycle = guard.clone();
+                tasks.spawn(async move {
+                    let _guard = lifecycle;
+                    (name, ops.unmount_entry(volume, false).await)
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                if let Ok((name, result)) = result {
+                    match result {
+                        Ok(()) => {
+                            let mut rt = self.runtime.lock().await;
+                            let entry = rt.entry(name).or_default();
+                            entry.reset_evidence();
+                            entry.state = MountState::Unmounted { manual: false };
+                        }
+                        Err(e) => warn!(mount = %name, error = %e, "pre-sleep unmount failed"),
+                    }
+                }
+            }
+        };
+        if tokio::time::timeout(budget, work).await.is_err() {
+            warn!("pre-sleep unmount budget exhausted");
         }
     }
 
@@ -902,8 +1030,6 @@ impl Engine {
         mut power: Option<tokio::sync::mpsc::UnboundedReceiver<power::PowerEvent>>,
     ) {
         loop {
-            self.reconcile_once().await;
-
             let (poll, debounce, settle) = {
                 let cfg = self.cfg.read().await;
                 (
@@ -925,12 +1051,15 @@ impl Engine {
                 }
             };
 
-            tokio::select! {
-                _ = tokio::time::sleep(poll) => {}
-                _ = self.hint.notified() => {
-                    // debounce: absorb the burst, then reconcile once
-                    tokio::time::sleep(debounce).await;
+            let work = async {
+                self.reconcile_once().await;
+                tokio::select! {
+                    _ = tokio::time::sleep(poll) => {}
+                    _ = self.hint.notified() => tokio::time::sleep(debounce).await,
                 }
+            };
+            tokio::select! {
+                biased;
                 event = power_event => {
                     match event {
                         Some(power::PowerEvent::WillSleep { ack }) => {
@@ -945,9 +1074,13 @@ impl Engine {
                             info!("system woke; settling before trusting conditions");
                             self.note_wake(settle).await;
                         }
-                        None => power = None,
+                        None => {
+                            power = None;
+                            if self.sleeping.load(Ordering::Acquire) { self.note_wake(settle).await; }
+                        }
                     }
                 }
+                _ = work => {}
             }
 
             let wall_elapsed = wall_before.elapsed().unwrap_or_default();
