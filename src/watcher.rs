@@ -66,6 +66,8 @@ pub async fn run(engine: Arc<Engine>) {
                         }
                     }
                 }
+                // A closed pipe or a decoding failure need not mean the child exited.
+                let _ = child.start_kill();
                 let _ = child.wait().await;
                 warn!("route monitor exited; restarting in 5s");
             }
