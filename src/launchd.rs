@@ -19,6 +19,25 @@ pub fn plist_path() -> PathBuf {
 /// unconditional KeepAlive turns `mountctl uninstall`, and any deliberate
 /// shutdown, into a respawn loop.
 pub fn render_plist(daemon_path: &str, log_path: &str) -> String {
+    render_plist_with_args(daemon_path, log_path, &[])
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn render_plist_with_args(daemon_path: &str, log_path: &str, args: &[String]) -> String {
+    let daemon_path = xml_escape(daemon_path);
+    let log_path = xml_escape(log_path);
+    let args = args
+        .iter()
+        .map(|arg| format!("        <string>{}</string>\n", xml_escape(arg)))
+        .collect::<String>();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -30,7 +49,7 @@ pub fn render_plist(daemon_path: &str, log_path: &str) -> String {
     <array>
         <string>{daemon_path}</string>
         <string>run</string>
-    </array>
+{args}    </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -56,20 +75,119 @@ fn log_path() -> PathBuf {
         .join("Library/Logs/mountd.log")
 }
 
-async fn launchctl(args: &[String]) -> Result<()> {
-    let out = tokio::process::Command::new("/bin/launchctl")
+async fn command_output(program: &str, args: &[String]) -> Result<std::process::Output> {
+    tokio::process::Command::new(program)
         .args(args)
+        .kill_on_drop(true)
         .output()
         .await
-        .context("running launchctl")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "launchctl {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+        .with_context(|| format!("running {program}"))
+}
+
+async fn launchctl(args: &[String]) -> Result<()> {
+    let out = command_output("/bin/launchctl", args)
+        .await
+        .map_err(UnsettledMutation)?;
+    if out.status.code().is_none() {
+        return Err(
+            UnsettledMutation(anyhow::anyhow!("launchctl client terminated by signal")).into(),
         );
     }
+    anyhow::ensure!(
+        out.status.success(),
+        "launchctl {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     Ok(())
+}
+
+async fn is_loaded() -> Result<bool> {
+    let target = format!("{}/{}", gui_domain(), LABEL);
+    let out = command_output("/bin/launchctl", &["print".into(), target.clone()]).await?;
+    if !out.status.success() {
+        let error = String::from_utf8_lossy(&out.stderr);
+        // Only absence is harmless. Permission and domain errors must not be
+        // hidden while replacing files beneath a still-running service.
+        anyhow::ensure!(
+            error.contains("Could not find service") && error.contains(LABEL),
+            "cannot inspect {target}: {}",
+            error.trim()
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("launchd mutation outcome is uncertain; settle the service before retrying: {0}")]
+struct UnsettledMutation(anyhow::Error);
+
+async fn verify_mutation(
+    result: Result<()>,
+    expected_loaded: bool,
+    inspect: impl std::future::Future<Output = Result<bool>>,
+) -> Result<()> {
+    // A snapshot cannot order after a request whose client timed out or still exists.
+    if result
+        .as_ref()
+        .is_err_and(|error| error.is::<UnsettledMutation>())
+    {
+        return result;
+    }
+    let loaded = inspect.await.map_err(UnsettledMutation)?;
+    if loaded == expected_loaded {
+        return Ok(());
+    }
+    result?;
+    Err(UnsettledMutation(anyhow::anyhow!(
+        "service has not reached the requested state"
+    ))
+    .into())
+}
+
+async fn bootout() -> Result<bool> {
+    if !is_loaded().await? {
+        return Ok(false);
+    }
+    let result = launchctl(&["bootout".into(), format!("{}/{}", gui_domain(), LABEL)]).await;
+    verify_mutation(result, false, is_loaded()).await?;
+    Ok(true)
+}
+
+async fn bootstrap(path: &std::path::Path) -> Result<()> {
+    let result = launchctl(&[
+        "bootstrap".into(),
+        gui_domain(),
+        path.to_string_lossy().into_owned(),
+    ])
+    .await;
+    verify_mutation(result, true, is_loaded()).await
+}
+
+// Save recovery bytes before any service or plist mutation can occur.
+fn backup_plist(path: &std::path::Path, previous: Option<&[u8]>) -> Result<Option<PathBuf>> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    let backup = path.with_extension(format!("plist.recovery.{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&backup)
+        .context("saving previous plist before installation")?;
+    file.write_all(previous)?;
+    Ok(Some(backup))
+}
+
+fn preserved_args(args: Vec<String>) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        args.get(1).map(String::as_str) == Some("run"),
+        "existing LaunchAgent does not run mountd; refusing to overwrite it"
+    );
+    Ok(args.into_iter().skip(2).collect())
 }
 
 fn gui_domain() -> String {
@@ -92,33 +210,123 @@ pub fn daemon_path(current_exe: &std::path::Path) -> Result<PathBuf> {
     Ok(daemon)
 }
 
+fn lock_install() -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = plist_path().with_extension("lock");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "another process is changing the LaunchAgent"
+    );
+    Ok(lock)
+}
+
 /// Write the plist for the sibling mountd binary and bootstrap it.
 pub async fn install() -> Result<()> {
     let exe = std::env::current_exe().context("locating current binary")?;
     let daemon = daemon_path(&exe)?;
-    let plist = render_plist(&daemon.to_string_lossy(), &log_path().to_string_lossy());
+    let _lock = lock_install()?;
     let path = plist_path();
-    if let Some(dir) = path.parent() {
+    let args = if path.try_exists()? {
+        let out = command_output(
+            "/usr/bin/plutil",
+            &[
+                "-extract".into(),
+                "ProgramArguments".into(),
+                "json".into(),
+                "-o".into(),
+                "-".into(),
+                path.to_string_lossy().into_owned(),
+            ],
+        )
+        .await?;
+        anyhow::ensure!(
+            out.status.success(),
+            "cannot read existing LaunchAgent; leaving it unchanged"
+        );
+        preserved_args(
+            serde_json::from_slice(&out.stdout).context("reading existing ProgramArguments")?,
+        )?
+    } else {
+        Vec::new()
+    };
+    let plist = render_plist_with_args(
+        &daemon.to_string_lossy(),
+        &log_path().to_string_lossy(),
+        &args,
+    );
+    if let Some(dir) = log_path().parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
-    tokio::fs::write(&path, plist)
-        .await
-        .with_context(|| format!("writing {}", path.display()))?;
-    // re-bootstrap if already loaded
-    let _ = launchctl(&["bootout".into(), format!("{}/{}", gui_domain(), LABEL)]).await;
-    launchctl(&[
-        "bootstrap".into(),
-        gui_domain(),
-        path.to_string_lossy().into_owned(),
-    ])
-    .await?;
-    Ok(())
+    let previous = if path.try_exists()? {
+        Some(tokio::fs::read(&path).await?)
+    } else {
+        None
+    };
+    let backup = backup_plist(&path, previous.as_deref())?;
+    let mut restored = false;
+    let result = async {
+        let was_loaded = bootout().await?;
+        let apply = async {
+            tokio::fs::write(&path, plist)
+                .await
+                .with_context(|| format!("writing {}", path.display()))?;
+            bootstrap(&path).await
+        }
+        .await;
+        if let Err(error) = apply {
+            if error.is::<UnsettledMutation>() {
+                return Err(error.context("attempted plist retained; automatic rollback skipped"));
+            }
+            bootout()
+                .await
+                .context("cannot settle registration for rollback; attempted plist retained")?;
+            if let Some(previous) = previous {
+                tokio::fs::write(&path, previous)
+                    .await
+                    .context("restoring previous LaunchAgent")?;
+                if was_loaded {
+                    bootstrap(&path)
+                        .await
+                        .context("restarting previous LaunchAgent")?;
+                }
+            } else if path.try_exists()? {
+                tokio::fs::remove_file(&path).await?;
+            }
+            restored = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+    .await;
+    if let Some(backup) = backup {
+        if result.is_ok() || restored {
+            tokio::fs::remove_file(&backup)
+                .await
+                .context("removing completed recovery backup")?;
+        } else {
+            return result
+                .with_context(|| format!("previous plist retained at {}", backup.display()));
+        }
+    }
+    result
 }
 
 pub async fn uninstall() -> Result<()> {
-    let _ = launchctl(&["bootout".into(), format!("{}/{}", gui_domain(), LABEL)]).await;
+    let _lock = lock_install()?;
+    bootout().await?;
     let path = plist_path();
-    if path.exists() {
+    if path.try_exists()? {
         tokio::fs::remove_file(&path).await?;
     }
     Ok(())
