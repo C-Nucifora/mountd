@@ -20,7 +20,7 @@ use std::time::Duration;
 const SECURITY_ITEM_NOT_FOUND: i32 = 44;
 
 /// What happened when we asked the Keychain for a password.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FetchOutcome {
     Found(String),
     /// No such item — the usual "you never saved this credential" case.
@@ -30,6 +30,17 @@ pub enum FetchOutcome {
     /// ACL denial, a broken keychain, or unreadable output. Carries a short
     /// reason for `last_error`; never carries secret material.
     Failed(String),
+}
+
+impl std::fmt::Debug for FetchOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Found(_) => f.write_str("Found([redacted])"),
+            Self::Missing => f.write_str("Missing"),
+            Self::TimedOut => f.write_str("TimedOut"),
+            Self::Failed(_) => f.write_str("Failed([detail omitted])"),
+        }
+    }
 }
 
 impl FetchOutcome {
@@ -85,13 +96,7 @@ pub async fn fetch_smb_password(
         if out.status.code() == Some(SECURITY_ITEM_NOT_FOUND) {
             return FetchOutcome::Missing;
         }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let detail = if stderr.is_empty() {
-            format!("security exited {}", out.status)
-        } else {
-            stderr
-        };
-        return FetchOutcome::Failed(detail);
+        return FetchOutcome::Failed(format!("security exited {}", out.status));
     }
 
     let pw = match String::from_utf8(out.stdout) {
@@ -111,9 +116,7 @@ pub async fn fetch_smb_password(
     // Only `-g` distinguishes it from a password that merely looks like hex
     // ("deadbeef"), so pay for that second call in the rare ambiguous case.
     if looks_like_hex(&raw) {
-        if let Some(decoded) = disambiguate_hex(server, account, keychain, deadline).await {
-            return FetchOutcome::Found(decoded);
-        }
+        return disambiguate_hex(server, account, keychain, deadline, raw).await;
     }
     FetchOutcome::Found(raw)
 }
@@ -144,7 +147,8 @@ async fn disambiguate_hex(
     account: &str,
     keychain: Option<&Path>,
     deadline: Duration,
-) -> Option<String> {
+    raw: String,
+) -> FetchOutcome {
     let mut cmd = tokio::process::Command::new("/usr/bin/security");
     cmd.args([
         "find-internet-password",
@@ -161,19 +165,35 @@ async fn disambiguate_hex(
     }
     cmd.kill_on_drop(true);
 
-    let out = tokio::time::timeout(deadline, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    // The password goes to stderr; the item's attributes go to stdout.
+    let out = match tokio::time::timeout(deadline, cmd.output()).await {
+        Err(_) => return FetchOutcome::TimedOut,
+        Ok(Ok(out)) if out.status.success() => out,
+        _ => return FetchOutcome::Failed("could not verify password encoding".into()),
+    };
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let line = stderr
+    let mut records = stderr
         .lines()
-        .find(|l| l.trim_start().starts_with("password:"))?;
-    let rest = line.split_once("password:")?.1.trim();
-    let hex = rest.strip_prefix("0x")?;
-    let hex = hex.split_whitespace().next()?;
-    decode_hex(&hex.to_ascii_lowercase())
+        .filter_map(|line| line.trim_start().strip_prefix("password:"));
+    let invalid = || FetchOutcome::Failed("ambiguous Keychain password metadata".into());
+    let Some(record) = records.next() else {
+        return invalid();
+    };
+    if records.next().is_some() {
+        return invalid();
+    }
+    let record = record.trim();
+    if record == format!("\"{raw}\"") {
+        return FetchOutcome::Found(raw);
+    }
+    let hex = record
+        .strip_prefix("0x")
+        .and_then(|s| s.split_whitespace().next());
+    if hex.is_some_and(|value| value.eq_ignore_ascii_case(&raw)) {
+        return decode_hex(&raw)
+            .map(FetchOutcome::Found)
+            .unwrap_or_else(invalid);
+    }
+    invalid()
 }
 
 #[cfg(test)]

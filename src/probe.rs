@@ -64,29 +64,31 @@ pub async fn select_endpoint<P>(cands: &[Candidate], stagger: Duration, probe: P
 where
     P: Fn(String, u16, Duration) -> BoxFut<bool> + Clone + Send + 'static,
 {
-    let handles: Vec<_> = cands
-        .iter()
-        .enumerate()
-        .map(|(rank, c)| {
-            let c = c.clone();
-            let probe = probe.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(stagger * rank as u32).await;
-                probe(c.address, c.port, c.timeout).await
-            })
-        })
-        .collect();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (rank, c) in cands.iter().cloned().enumerate() {
+        let probe = probe.clone();
+        tasks.spawn(async move {
+            tokio::time::sleep(stagger.saturating_mul(rank as u32)).await;
+            (rank, probe(c.address, c.port, c.timeout).await)
+        });
+    }
 
-    // Every handle is awaited even after a winner is known, so no probe task
-    // outlives this call still holding a socket.
-    let mut winner = None;
-    for (c, handle) in cands.iter().zip(handles) {
-        let up = handle.await.unwrap_or(false);
-        if winner.is_none() && up {
-            winner = Some(c.index);
+    // Once every higher rank has failed, a success is final. Dropping
+    // the set also cancels outstanding probes if the caller goes away.
+    let mut results = vec![None; cands.len()];
+    let mut next = 0;
+    while let Some(result) = tasks.join_next().await {
+        let (rank, up) = result.ok()?;
+        results[rank] = Some(up);
+        while let Some(Some(reachable)) = results.get(next) {
+            if *reachable {
+                tasks.shutdown().await;
+                return Some(cands[next].index);
+            }
+            next += 1;
         }
     }
-    winner
+    None
 }
 
 /// `select_endpoint` against the real network.

@@ -10,6 +10,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("{0}")]
+    InvalidConfig(String),
     #[error("TOML parse error: {0}")]
     Toml(#[from] toml::de::Error),
     #[error("mount `{mount}` references unknown {kind} `{name}`")]
@@ -469,7 +471,7 @@ impl Config {
     fn resolve_mountpoints(&mut self) {
         let root = self.defaults.mount_root.trim_end_matches('/').to_string();
         for m in &mut self.mounts {
-            if !m.mountpoint.contains('/') && !m.mountpoint.is_empty() {
+            if !m.mountpoint.contains('/') && !m.mountpoint.is_empty() && m.mountpoint != "~" {
                 m.mountpoint = format!("{}/{}", root, m.mountpoint);
             }
         }
@@ -496,8 +498,69 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        let root = &self.defaults.mount_root;
+        if !(root.starts_with('/') || root == "~" || root.starts_with("~/"))
+            || root.contains('\0')
+            || root.split('/').any(|part| matches!(part, "." | ".."))
+        {
+            return Err(ConfigError::InvalidConfig(
+                "mount_root must be absolute or start with ~/ and contain no dot components or NUL"
+                    .into(),
+            ));
+        }
+        if self.defaults.probe_timeout_ms == 0 {
+            return Err(ConfigError::InvalidConfig(
+                "probe_timeout_ms must be positive".into(),
+            ));
+        }
+        for (name, dep) in &self.deps {
+            if dep.cmd.trim().is_empty()
+                || dep.cmd.contains('\0')
+                || dep.args.iter().any(|a| a.contains('\0'))
+            {
+                return Err(ConfigError::InvalidConfig(format!(
+                    "dep `{name}` needs a valid command and arguments"
+                )));
+            }
+            if dep.equals.is_some() && dep.json_path.is_none() {
+                return Err(ConfigError::InvalidConfig(format!(
+                    "dep `{name}`: equals requires json_path"
+                )));
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         for m in &self.mounts {
+            let invalid = |msg: &str| ConfigError::Invalid {
+                mount: m.name.clone(),
+                msg: msg.into(),
+            };
+            if m.name.trim().is_empty() || m.name.chars().any(char::is_control) {
+                return Err(invalid(
+                    "name must be nonempty and contain no control characters",
+                ));
+            }
+            if m.policy.health_failures == 0 || m.policy.migrate_confirmations == 0 {
+                return Err(invalid(
+                    "health_failures and migrate_confirmations must be positive",
+                ));
+            }
+            if [
+                m.share.as_deref(),
+                m.export.as_deref(),
+                m.username.as_deref(),
+                m.keychain_server.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| s.is_empty() || s.contains('\0'))
+            {
+                return Err(invalid("share, export, username and keychain_server must be nonempty and NUL-free when supplied"));
+            }
+            if m.protocol == Protocol::Nfs
+                && m.export.as_deref().is_some_and(|v| !v.starts_with('/'))
+            {
+                return Err(invalid("NFS export must be absolute"));
+            }
             if !seen.insert(m.name.clone()) {
                 return Err(ConfigError::DuplicateMount(m.name.clone()));
             }
@@ -523,6 +586,22 @@ impl Config {
                 self.check_ref(&m.name, r)?;
             }
             for ep in &m.endpoints {
+                if ep.probe_timeout_ms == Some(0) {
+                    return Err(invalid("endpoint probe_timeout_ms must be positive"));
+                }
+                if ep.address.is_empty()
+                    || ep.address.chars().any(|c| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || matches!(c, '/' | '\\' | '@' | '?' | '#' | '%' | '[' | ']')
+                    })
+                    || (ep.address.contains(':')
+                        && ep.address.parse::<std::net::Ipv6Addr>().is_err())
+                {
+                    return Err(invalid(
+                        "endpoint address must be a bare hostname or IP address",
+                    ));
+                }
                 if let Some(r) = &ep.only_if {
                     self.check_ref(&m.name, r)?;
                 }
@@ -583,6 +662,15 @@ impl Config {
             return Err(ConfigError::Invalid {
                 mount: m.name.clone(),
                 msg: "mountpoint is empty".into(),
+            });
+        }
+        if mp.contains('\0')
+            || mp.split('/').any(|part| matches!(part, "." | ".."))
+            || mp.trim_end_matches('/') == "~"
+        {
+            return Err(ConfigError::Invalid {
+                mount: m.name.clone(),
+                msg: "mountpoint cannot be home or contain dot components or NUL".into(),
             });
         }
         if !(mp.starts_with('/') || mp == "~" || mp.starts_with("~/")) {
