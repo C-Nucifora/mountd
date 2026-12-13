@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::warn;
 
+use crate::config::MAX_CONTROL_REQUEST_BYTES as MAX_REQUEST_BYTES;
 use crate::engine::{Engine, MountStatus};
 
 /// Socket path: `~/Library/Application Support/mountd/mountd.sock`.
@@ -107,8 +108,6 @@ pub async fn handle_request(engine: &Engine, req: Request) -> Response {
     }
 }
 
-/// A request line longer than this is a bug or a stuck pipe, not a command.
-const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 /// A client that connects and then says nothing must not pin a task and an fd
 /// forever; fd exhaustion is what turns a stuck client into a dead server.
 const CONN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -162,6 +161,8 @@ pub async fn bind_socket(path: &std::path::Path) -> Result<(UnixListener, File)>
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
         "socket directory must be owned by this user and not writable by others"
     );
+    // Keep other users outside even during bind's initial umask-dependent mode.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -246,6 +247,10 @@ pub async fn serve_bound_until(
                         continue;
                     }
                 };
+                if connections.len() >= 64 {
+                    drop(stream);
+                    continue;
+                }
                 let engine = engine.clone();
                 let lock = lock.clone();
                 connections.spawn(async move {
@@ -280,9 +285,17 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Client side: send one request, read one response.
 pub async fn client_request(path: &PathBuf, req: &Request) -> Result<Response> {
-    tokio::time::timeout(CLIENT_TIMEOUT, client_request_inner(path, req))
+    client_request_with_timeout(path, req, CLIENT_TIMEOUT).await
+}
+
+async fn client_request_with_timeout(
+    path: &PathBuf,
+    req: &Request,
+    deadline: Duration,
+) -> Result<Response> {
+    tokio::time::timeout(deadline, client_request_inner(path, req))
         .await
-        .with_context(|| format!("mountd did not respond within {CLIENT_TIMEOUT:?}"))?
+        .with_context(|| format!("mountd did not respond within {deadline:?}"))?
 }
 
 async fn client_request_inner(path: &PathBuf, req: &Request) -> Result<Response> {
@@ -310,6 +323,141 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::engine::Engine;
+
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn framing_rejects_truncation_and_oversize() {
+        assert!(read_frame(&b"{}"[..], 10)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("newline"));
+        assert!(read_frame(&b"{}   \n"[..], 5)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds"));
+        assert_eq!(read_frame(&b"{}\n"[..], 3).await.unwrap(), "{}\n");
+    }
+
+    #[tokio::test]
+    async fn singleton_and_private_permissions() {
+        let dir = private_dir();
+        let path = dir.path().join("test.sock");
+        let (listener, lock) = bind_socket(&path).await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(dir.path()).unwrap().mode() & 0o777, 0o700);
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        assert!(bind_socket(&path).await.is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        drop(listener);
+        drop(lock);
+        let (_listener, _lock) = bind_socket(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsafe_paths_and_live_legacy_socket_are_preserved() {
+        let dir = private_dir();
+        let path = dir.path().join("test.sock");
+        std::fs::write(&path, "keep").unwrap();
+        assert!(bind_socket(&path).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(bind_socket(&path).await.is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        std::fs::remove_file(&path).unwrap();
+        let _legacy = UnixListener::bind(&path).unwrap();
+        assert!(bind_socket(&path).await.is_err());
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn rejects_symlinked_parent_and_lock() {
+        let dir = private_dir();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(bind_socket(&alias.join("test.sock")).await.is_err());
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, real.join("test.lock")).unwrap();
+        assert!(bind_socket(&real.join("test.sock")).await.is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn client_deadline_bounds_an_idle_daemon() {
+        let dir = private_dir();
+        let path = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let request =
+            client_request_with_timeout(&path, &Request::Status, Duration::from_millis(50));
+        let (response, peer) = tokio::join!(request, listener.accept());
+        let _peer = peer.unwrap();
+        assert!(response
+            .unwrap_err()
+            .to_string()
+            .contains("did not respond"));
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_drains_accepted_requests_before_unlocking() {
+        let cfg = Config::from_toml_str("").unwrap();
+        let engine = Engine::new(PathBuf::from("/nonexistent"), cfg);
+        let dir = private_dir();
+        let path = dir.path().join("test.sock");
+        let (listener, lock) = bind_socket(&path).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut server = tokio::spawn(serve_bound_until(engine, listener, lock, async {
+            let _ = rx.await;
+        }));
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        stream.write_all(b"{\"cmd\":\"status\"}").await.unwrap();
+        // A round trip on another connection establishes that the first was accepted.
+        assert!(client_request(&path, &Request::Poke).await.unwrap().ok);
+        tx.send(()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut server)
+            .await
+            .is_err());
+        assert!(bind_socket(&path).await.is_err());
+        stream.write_all(b"\n").await.unwrap();
+        let line = read_frame(&mut stream, MAX_RESPONSE_BYTES).await.unwrap();
+        assert!(serde_json::from_str::<Response>(&line).unwrap().ok);
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (_listener, _lock) = bind_socket(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_request_is_closed_at_the_transport_deadline() {
+        let cfg = Config::from_toml_str("").unwrap();
+        let engine = Engine::new(PathBuf::from("/nonexistent"), cfg);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        tokio::time::timeout(CONN_TIMEOUT + Duration::from_secs(2), async {
+            let error = serve_conn(engine, server).await.unwrap_err();
+            assert!(error
+                .downcast_ref::<tokio::time::error::Elapsed>()
+                .is_some());
+            assert_eq!(
+                client.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn request_serialization_round_trip() {
@@ -345,7 +493,7 @@ mountpoint = "~/mnt/a"
         )
         .unwrap();
         let engine = Engine::new(PathBuf::from("/nonexistent"), cfg);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let path = dir.path().join("test.sock");
 
         let server = tokio::spawn(serve(engine, path.clone()));
@@ -373,7 +521,7 @@ mountpoint = "~/mnt/a"
     async fn bad_request_gets_error_response() {
         let cfg = Config::from_toml_str("").unwrap();
         let engine = Engine::new(PathBuf::from("/nonexistent"), cfg);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let path = dir.path().join("test.sock");
         let server = tokio::spawn(serve(engine, path.clone()));
         for _ in 0..50 {

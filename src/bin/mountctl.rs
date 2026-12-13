@@ -54,6 +54,12 @@ async fn send(req: ipc::Request) -> Result<ipc::Response> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let result = run().await;
+    mountd::mountcmd::drain_commands().await;
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Status { json } => {

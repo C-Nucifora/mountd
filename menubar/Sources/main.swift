@@ -8,74 +8,6 @@
 
 import AppKit
 import Foundation
-import Darwin
-
-/// Bounded child execution. Nonblocking reads avoid workers stranded on pipes
-/// inherited by grandchildren, and SIGKILL handles a child that ignores SIGTERM.
-func runCommand(_ executable: String, args: [String], timeout: TimeInterval) -> (Data?, String?) {
-  let proc = Process()
-  proc.executableURL = URL(fileURLWithPath: executable)
-  proc.arguments = args
-  let output = Pipe()
-  let errors = Pipe()
-  proc.standardOutput = output
-  proc.standardError = errors
-  defer {
-    try? output.fileHandleForReading.close()
-    try? errors.fileHandleForReading.close()
-    try? output.fileHandleForWriting.close()
-    try? errors.fileHandleForWriting.close()
-  }
-  for pipe in [output, errors] {
-    let fd = pipe.fileHandleForReading.fileDescriptor
-    guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else {
-      return (nil, "could not configure mountctl output")
-    }
-  }
-  do {
-    try proc.run()
-  } catch {
-    return (nil, error.localizedDescription)
-  }
-  // A parent write handle would prevent EOF after the child exits.
-  try? output.fileHandleForWriting.close()
-  try? errors.fileHandleForWriting.close()
-  let deadline = DispatchTime.now() + timeout
-  var stdout = Data()
-  var stderr = Data()
-  var readFailed = false
-  func drain(_ pipe: Pipe, into data: inout Data) {
-    var buffer = [UInt8](repeating: 0, count: 8192)
-    // Check the deadline while draining a continuously writable pipe.
-    while DispatchTime.now() < deadline {
-      let n = Darwin.read(pipe.fileHandleForReading.fileDescriptor, &buffer, buffer.count)
-      if n > 0 {
-        data.append(contentsOf: buffer.prefix(n))
-      } else {
-        if n < 0 && errno != EAGAIN && errno != EINTR { readFailed = true }
-        return
-      }
-    }
-  }
-  while true {
-    drain(output, into: &stdout)
-    drain(errors, into: &stderr)
-    if readFailed || DispatchTime.now() >= deadline {
-      if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
-      return (nil, readFailed ? "could not read mountctl output" : "mountctl timed out after \(Int(timeout))s")
-    }
-    if !proc.isRunning { break }
-    Thread.sleep(forTimeInterval: 0.01)
-  }
-  // Collect bytes written between the last read and process termination.
-  drain(output, into: &stdout)
-  drain(errors, into: &stderr)
-  if DispatchTime.now() >= deadline { return (nil, "mountctl timed out after \(Int(timeout))s") }
-  if readFailed { return (nil, "could not read mountctl output") }
-  if proc.terminationStatus == 0 { return (stdout, nil) }
-  let message = String(data: stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-  return (nil, message?.isEmpty == false ? message : "mountctl exited \(proc.terminationStatus)")
-}
 
 struct MountStatus: Codable, Equatable {
   let name: String
@@ -125,8 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   /// does not rebuild the items under the user's cursor.
   var menuIsOpen = false
   var pendingRebuild = false
-  var refreshGeneration: UInt = 0
-  var appliedGeneration: UInt = 0
+  var refreshing = false
+  var refreshPending = false
+  var revealing = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -181,11 +114,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   func refresh() {
-    refreshGeneration &+= 1
-    let generation = refreshGeneration
+    guard !refreshing else {
+      refreshPending = true
+      return
+    }
+    refreshing = true
     runMountctl(["status", "--json"]) { [weak self] data, error in
-      guard let self, generation > self.appliedGeneration else { return }
-      self.appliedGeneration = generation
+      guard let self else { return }
+      self.refreshing = false
+      defer {
+        if self.refreshPending {
+          self.refreshPending = false
+          self.refresh()
+        }
+      }
       let newStatuses: [MountStatus]
       let newError: String?
       if let data, let parsed = try? JSONDecoder().decode([MountStatus].self, from: data) {
@@ -338,10 +280,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   /// resolves it — on a dead SMB mount that blocks for as long as the SMB
   /// client takes to give up, freezing the status item and then Finder.
   func reveal(_ status: MountStatus) {
+    guard !revealing else { return }
+    revealing = true
     let path = expandTilde(status.mountpoint)
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
       DispatchQueue.main.async { [weak self] in
+        self?.revealing = false
         self?.refresh()
       }
     }

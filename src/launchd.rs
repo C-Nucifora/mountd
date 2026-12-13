@@ -3,6 +3,7 @@
 //! volumes and can't reach the login Keychain.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -59,6 +60,8 @@ fn render_plist_with_args(daemon_path: &str, log_path: &str, args: &[String]) ->
     </dict>
     <key>ProcessType</key>
     <string>Background</string>
+    <key>ExitTimeOut</key>
+    <integer>0</integer>
     <key>StandardOutPath</key>
     <string>{log_path}</string>
     <key>StandardErrorPath</key>
@@ -76,12 +79,17 @@ fn log_path() -> PathBuf {
 }
 
 async fn command_output(program: &str, args: &[String]) -> Result<std::process::Output> {
-    tokio::process::Command::new(program)
-        .args(args)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("running {program}"))
+    run_command(program, args, Duration::from_secs(10)).await
+}
+
+async fn run_command(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    crate::mountcmd::command_output(command, timeout, std::sync::Arc::new(())).await
 }
 
 async fn launchctl(args: &[String]) -> Result<()> {
@@ -336,6 +344,81 @@ pub async fn uninstall() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn pending_or_timed_out_mutations_cannot_be_promoted_by_a_snapshot() {
+        for cause in [
+            anyhow::Error::from(crate::mountcmd::CleanupPending),
+            anyhow::Error::from(crate::mountcmd::CommandTimedOut),
+        ] {
+            let inspected = std::sync::atomic::AtomicBool::new(false);
+            let result = verify_mutation(Err(UnsettledMutation(cause).into()), true, async {
+                inspected.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            })
+            .await;
+            assert!(result.unwrap_err().is::<UnsettledMutation>());
+            assert!(!inspected.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        assert!(verify_mutation(Ok(()), true, async { Ok(false) })
+            .await
+            .unwrap_err()
+            .is::<UnsettledMutation>());
+    }
+
+    #[test]
+    fn recovery_backup_precedes_mutation_and_cannot_overwrite_another_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.plist");
+        std::fs::write(&path, b"previous").unwrap();
+        let backup = backup_plist(&path, Some(b"previous")).unwrap().unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(backup_plist(&path, Some(b"replacement")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn plist_escapes_paths_and_preserves_custom_config() {
+        let args = preserved_args(vec![
+            "/old/mountd".into(),
+            "run".into(),
+            "--config".into(),
+            "/tmp/a&b.toml".into(),
+        ])
+        .unwrap();
+        let plist = render_plist_with_args("/tmp/a<b/mountd", "/tmp/a&b.log", &args);
+        assert!(plist.contains("/tmp/a&lt;b/mountd"));
+        assert!(plist.contains("/tmp/a&amp;b.log"));
+        assert!(plist.contains("<string>--config</string>"));
+        assert!(plist.contains("/tmp/a&amp;b.toml"));
+        assert!(preserved_args(vec!["mountd".into(), "check".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn command_failure_is_reported() {
+        assert!(command_output("/no/such/synthetic-command", &[])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn command_deadline_stops_an_owned_synthetic_child() {
+        let start = std::time::Instant::now();
+        let result = run_command(
+            "/bin/sh",
+            &["-c".into(), "exec sleep 5".into()],
+            Duration::from_millis(30),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
     #[test]
     fn plist_contains_program_and_keepalive() {
         let p = render_plist("/usr/local/bin/mountd", "/tmp/mountd.log");
@@ -353,6 +436,10 @@ mod tests {
         let p = render_plist("/usr/local/bin/mountd", "/tmp/mountd.log");
         assert!(p.contains("<key>SuccessfulExit</key>"), "{p}");
         assert!(!p.contains("<key>KeepAlive</key>\n    <true/>"), "{p}");
+        assert!(
+            p.contains("<key>ExitTimeOut</key>\n    <integer>0</integer>"),
+            "{p}"
+        );
     }
 
     #[test]
