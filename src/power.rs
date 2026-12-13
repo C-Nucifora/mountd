@@ -17,8 +17,12 @@
 use std::ffi::c_void;
 use std::time::Duration;
 
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, warn};
+use tracing::warn;
 
 #[derive(Debug)]
 pub enum PowerEvent {
@@ -89,7 +93,7 @@ struct CallbackContext {
     root_port: io_connect_t,
     tx: mpsc::UnboundedSender<PowerEvent>,
     /// How long the daemon may take to unmount before we acknowledge anyway.
-    budget: Duration,
+    budget: Box<dyn Fn() -> Duration + Send>,
 }
 
 extern "C" fn power_callback(
@@ -116,13 +120,10 @@ extern "C" fn power_callback(
             }
             // Block this callback until the engine is done or the budget
             // elapses — the kernel is holding sleep open for us either way.
-            let _ = ack_rx.blocking_recv_timeout(ctx.budget);
+            let _ = ack_rx.blocking_recv_timeout((ctx.budget)());
             unsafe { IOAllowPowerChange(ctx.root_port, notification_id) };
         }
-        K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP => {
-            debug!("pending sleep cancelled");
-        }
-        K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
+        K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP | K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
             let _ = ctx.tx.send(PowerEvent::DidWake);
         }
         _ => {}
@@ -137,13 +138,13 @@ trait BlockingRecvTimeout {
 
 impl BlockingRecvTimeout for oneshot::Receiver<()> {
     fn blocking_recv_timeout(mut self, timeout: Duration) -> Result<(), ()> {
-        let deadline = std::time::Instant::now() + timeout;
+        let start = std::time::Instant::now();
         loop {
             match self.try_recv() {
                 Ok(()) => return Ok(()),
                 Err(oneshot::error::TryRecvError::Closed) => return Ok(()),
                 Err(oneshot::error::TryRecvError::Empty) => {
-                    if std::time::Instant::now() >= deadline {
+                    if start.elapsed() >= timeout {
                         return Err(());
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -160,6 +161,16 @@ impl BlockingRecvTimeout for oneshot::Receiver<()> {
 /// monotonic-clock gap, so power notifications are an upgrade, not a
 /// dependency.
 pub fn watch(budget: Duration) -> mpsc::UnboundedReceiver<PowerEvent> {
+    watch_with_budget(move || budget)
+}
+
+pub fn watch_shared(budget: Arc<AtomicU64>) -> mpsc::UnboundedReceiver<PowerEvent> {
+    watch_with_budget(move || Duration::from_secs(budget.load(Ordering::Acquire)))
+}
+
+fn watch_with_budget(
+    budget: impl Fn() -> Duration + Send + 'static,
+) -> mpsc::UnboundedReceiver<PowerEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
 
     std::thread::Builder::new()
@@ -171,7 +182,7 @@ pub fn watch(budget: Duration) -> mpsc::UnboundedReceiver<PowerEvent> {
             let ctx = Box::new(CallbackContext {
                 root_port: 0,
                 tx,
-                budget,
+                budget: Box::new(budget),
             });
             let ctx_ptr = Box::into_raw(ctx);
 

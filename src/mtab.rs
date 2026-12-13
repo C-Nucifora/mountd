@@ -11,6 +11,42 @@ pub struct MountEntry {
     pub on: String,
 }
 
+impl MountEntry {
+    /// Only adopt an exact configured source. Never resolve a hostname here.
+    /// DNS can change after a mount and would make an unrelated volume look safe.
+    pub fn configured_address<'a>(&self, spec: &'a crate::config::MountSpec) -> Option<&'a str> {
+        use crate::config::Protocol;
+
+        let host = match spec.protocol {
+            Protocol::Smb if self.fstype == "smbfs" => {
+                let (authority, share) = self.from.strip_prefix("//")?.split_once('/')?;
+                let expected = spec.share.as_deref()?;
+                if share != expected && share != crate::mountcmd::url_escape(expected) {
+                    return None;
+                }
+                authority.rsplit('@').next()?
+            }
+            Protocol::Nfs if self.fstype == "nfs" => self
+                .from
+                .strip_suffix(spec.export.as_deref()?)?
+                .strip_suffix(':')?,
+            _ => return None,
+        };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let ip = host.parse::<std::net::IpAddr>().ok();
+        spec.endpoints
+            .iter()
+            .map(|ep| ep.address.as_str())
+            .find(|address| {
+                host.eq_ignore_ascii_case(address)
+                    || ip.is_some_and(|ip| address.parse::<std::net::IpAddr>() == Ok(ip))
+            })
+    }
+}
+
 fn cstr_field(bytes: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = bytes
         .iter()
@@ -22,25 +58,34 @@ fn cstr_field(bytes: &[libc::c_char]) -> String {
 
 /// List current mounts without blocking on dead filesystems.
 pub fn list() -> Vec<MountEntry> {
+    try_list().unwrap_or_default()
+}
+
+/// A failed or truncated enumeration cannot prove a mountpoint is empty.
+pub fn try_list() -> std::io::Result<Vec<MountEntry>> {
     unsafe {
         let count = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT);
         if count <= 0 {
-            return Vec::new();
+            return Err(std::io::Error::last_os_error());
         }
-        let mut buf: Vec<libc::statfs> = vec![std::mem::zeroed(); count as usize];
+        let mut buf: Vec<libc::statfs> = vec![std::mem::zeroed(); count as usize + 1];
         let bufsize = (buf.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
         let n = libc::getfsstat(buf.as_mut_ptr(), bufsize as _, libc::MNT_NOWAIT);
         if n <= 0 {
-            return Vec::new();
+            return Err(std::io::Error::last_os_error());
+        }
+        if n as usize >= buf.len() {
+            return Err(std::io::Error::other("mount table grew during enumeration"));
         }
         buf.truncate(n as usize);
-        buf.iter()
+        Ok(buf
+            .iter()
             .map(|s| MountEntry {
                 fstype: cstr_field(&s.f_fstypename),
                 from: cstr_field(&s.f_mntfromname),
                 on: cstr_field(&s.f_mntonname),
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -56,6 +101,20 @@ fn same_path(a: &str, b: &str) -> bool {
 /// would otherwise miss and make a mounted share look unmounted forever.
 pub fn find_by_mountpoint<'a>(entries: &'a [MountEntry], path: &str) -> Option<&'a MountEntry> {
     entries.iter().find(|e| same_path(&e.on, path))
+}
+
+/// Refuse to operate on a stack, even if one entry matches the configuration.
+pub fn unique_mount<'a>(
+    entries: &'a [MountEntry],
+    path: &str,
+) -> anyhow::Result<Option<&'a MountEntry>> {
+    let mut matches = entries.iter().filter(|e| same_path(&e.on, path));
+    let entry = matches.next();
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "multiple volumes mounted at {path}"
+    );
+    Ok(entry)
 }
 
 /// The address portion of a mount source, e.g. `//user@host/share` → `host`,

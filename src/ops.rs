@@ -22,7 +22,33 @@ use crate::BoxFut;
 /// Async methods take owned arguments and return a boxed future so the trait
 /// stays object-safe without an `async-trait` dependency.
 pub trait Ops: Send + Sync + 'static {
+    fn network_snapshot(&self) -> BoxFut<crate::fingerprint::NetSnapshot> {
+        Box::pin(crate::fingerprint::gather())
+    }
+
+    /// Filesystem-backed implementations return the prepared path. A slow
+    /// directory lookup invalidates the probe used to select the endpoint.
+    fn prepare_mount(&self, _spec: MountSpec) -> BoxFut<Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn mount_prepared(
+        &self,
+        spec: MountSpec,
+        address: String,
+        password: Option<String>,
+        _path: Option<String>,
+    ) -> BoxFut<Result<()>> {
+        self.mount(spec, address, password)
+    }
     fn list_mounts(&self) -> Vec<MountEntry>;
+    fn try_list_mounts(&self) -> std::io::Result<Vec<MountEntry>> {
+        Ok(self.list_mounts())
+    }
+
+    fn unmount_entry(&self, entry: MountEntry, force: bool) -> BoxFut<Result<()>> {
+        self.unmount(entry.on, force)
+    }
 
     fn mount(
         &self,
@@ -51,6 +77,31 @@ pub trait Ops: Send + Sync + 'static {
 pub struct SystemOps;
 
 impl Ops for SystemOps {
+    fn prepare_mount(&self, spec: MountSpec) -> BoxFut<Result<Option<String>>> {
+        Box::pin(async move { crate::mountcmd::prepare_mountpoint(&spec).await.map(Some) })
+    }
+
+    fn mount_prepared(
+        &self,
+        spec: MountSpec,
+        address: String,
+        password: Option<String>,
+        path: Option<String>,
+    ) -> BoxFut<Result<()>> {
+        Box::pin(async move {
+            let path = path.ok_or_else(|| anyhow::anyhow!("missing prepared mountpoint"))?;
+            crate::mountcmd::mount_prepared(&spec, &address, &path, password.as_deref()).await
+        })
+    }
+
+    fn try_list_mounts(&self) -> std::io::Result<Vec<MountEntry>> {
+        crate::mtab::try_list()
+    }
+
+    fn unmount_entry(&self, entry: MountEntry, force: bool) -> BoxFut<Result<()>> {
+        Box::pin(async move { crate::mountcmd::unmount_entry(&entry, force).await })
+    }
+
     fn list_mounts(&self) -> Vec<MountEntry> {
         crate::mtab::list()
     }
@@ -185,6 +236,10 @@ pub mod fake {
     }
 
     impl Ops for FakeOps {
+        fn network_snapshot(&self) -> BoxFut<crate::fingerprint::NetSnapshot> {
+            Box::pin(async { crate::fingerprint::NetSnapshot::default() })
+        }
+
         fn list_mounts(&self) -> Vec<MountEntry> {
             self.0
                 .lock()
@@ -192,7 +247,12 @@ pub mod fake {
                 .mounted
                 .iter()
                 .map(|(on, from)| MountEntry {
-                    fstype: "smbfs".into(),
+                    fstype: if from.starts_with("//") {
+                        "smbfs"
+                    } else {
+                        "nfs"
+                    }
+                    .into(),
                     from: from.clone(),
                     on: on.clone(),
                 })
@@ -218,8 +278,18 @@ pub mod fake {
                 if let Some(err) = st.mount_fails.get(&address).cloned() {
                     return Err(anyhow::anyhow!("{err}"));
                 }
-                st.mounted
-                    .insert(mountpoint, format!("//user@{address}/share"));
+                let source = match spec.protocol {
+                    crate::config::Protocol::Smb => crate::mountcmd::smb_source(
+                        spec.username.as_deref(),
+                        None,
+                        &address,
+                        spec.share.as_deref().unwrap(),
+                    ),
+                    crate::config::Protocol::Nfs => {
+                        format!("{address}:{}", spec.export.as_deref().unwrap())
+                    }
+                };
+                st.mounted.insert(mountpoint, source);
                 Ok(())
             })
         }
