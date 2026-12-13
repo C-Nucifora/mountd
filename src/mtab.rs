@@ -11,6 +11,42 @@ pub struct MountEntry {
     pub on: String,
 }
 
+impl MountEntry {
+    /// Only adopt an exact configured source. Never resolve a hostname here.
+    /// DNS can change after a mount and would make an unrelated volume look safe.
+    pub fn configured_address<'a>(&self, spec: &'a crate::config::MountSpec) -> Option<&'a str> {
+        use crate::config::Protocol;
+
+        let host = match spec.protocol {
+            Protocol::Smb if self.fstype == "smbfs" => {
+                let (authority, share) = self.from.strip_prefix("//")?.split_once('/')?;
+                let expected = spec.share.as_deref()?;
+                if share != expected && share != crate::mountcmd::url_escape(expected) {
+                    return None;
+                }
+                authority.rsplit('@').next()?
+            }
+            Protocol::Nfs if self.fstype == "nfs" => self
+                .from
+                .strip_suffix(spec.export.as_deref()?)?
+                .strip_suffix(':')?,
+            _ => return None,
+        };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let ip = host.parse::<std::net::IpAddr>().ok();
+        spec.endpoints
+            .iter()
+            .map(|ep| ep.address.as_str())
+            .find(|address| {
+                host.eq_ignore_ascii_case(address)
+                    || ip.is_some_and(|ip| address.parse::<std::net::IpAddr>() == Ok(ip))
+            })
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn cstr_field(bytes: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = bytes
@@ -72,6 +108,20 @@ fn same_path(a: &str, b: &str) -> bool {
 /// preparation rejects them without following remote filesystem ancestors.
 pub fn find_by_mountpoint<'a>(entries: &'a [MountEntry], path: &str) -> Option<&'a MountEntry> {
     entries.iter().find(|e| same_path(&e.on, path))
+}
+
+/// Refuse to operate on a stack, even if one entry matches the configuration.
+pub fn unique_mount<'a>(
+    entries: &'a [MountEntry],
+    path: &str,
+) -> anyhow::Result<Option<&'a MountEntry>> {
+    let mut matches = entries.iter().filter(|e| same_path(&e.on, path));
+    let entry = matches.next();
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "multiple volumes mounted at {path}"
+    );
+    Ok(entry)
 }
 
 /// The address portion of a mount source, e.g. `//user@host/share` → `host`,

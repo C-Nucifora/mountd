@@ -112,22 +112,26 @@ where
             let up = timeout(c.timeout, probe(c.address, c.port, c.timeout))
                 .await
                 .unwrap_or(false);
-            (rank, c.index, up)
+            (rank, up)
         });
     }
 
-    // JoinSet aborts outstanding probes if the caller is cancelled.
-    let mut winner = None;
-    let mut best_rank = usize::MAX;
+    // Once every higher rank has failed, a success is final. Dropping
+    // the set also cancels outstanding probes if the caller goes away.
+    let mut results = vec![None; cands.len()];
+    let mut next = 0;
     while let Some(result) = tasks.join_next().await {
-        if let Ok((rank, index, true)) = result {
-            if rank < best_rank {
-                best_rank = rank;
-                winner = Some(index);
+        let (rank, up) = result.ok()?;
+        results[rank] = Some(up);
+        while let Some(Some(reachable)) = results.get(next) {
+            if *reachable {
+                tasks.shutdown().await;
+                return Some(cands[next].index);
             }
+            next += 1;
         }
     }
-    winner
+    None
 }
 
 /// `select_endpoint` against the real network.

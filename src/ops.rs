@@ -45,6 +45,15 @@ pub trait Ops: Send + Sync + 'static {
     fn unmount(&self, mountpoint: String, force: bool, lease: OperationLease)
         -> BoxFut<Result<()>>;
 
+    fn unmount_entry(
+        &self,
+        entry: MountEntry,
+        force: bool,
+        lease: OperationLease,
+    ) -> BoxFut<Result<()>> {
+        self.unmount(entry.on, force, lease)
+    }
+
     fn fetch_password(
         &self,
         server: String,
@@ -98,6 +107,15 @@ impl Ops for SystemOps {
         lease: OperationLease,
     ) -> BoxFut<Result<()>> {
         Box::pin(async move { crate::mountcmd::unmount_owned(&mountpoint, force, lease).await })
+    }
+
+    fn unmount_entry(
+        &self,
+        entry: MountEntry,
+        force: bool,
+        lease: OperationLease,
+    ) -> BoxFut<Result<()>> {
+        Box::pin(async move { crate::mountcmd::unmount_entry(&entry, force, lease).await })
     }
 
     fn fetch_password(
@@ -284,7 +302,12 @@ pub mod fake {
                 .mounted
                 .iter()
                 .map(|(on, from)| MountEntry {
-                    fstype: "smbfs".into(),
+                    fstype: if from.starts_with("//") {
+                        "smbfs"
+                    } else {
+                        "nfs"
+                    }
+                    .into(),
                     from: from.clone(),
                     on: on.clone(),
                 })
@@ -322,8 +345,18 @@ pub mod fake {
                 if let Some(err) = st.mount_fails.get(&address).cloned() {
                     return Err(anyhow::anyhow!("{err}"));
                 }
-                st.mounted
-                    .insert(mountpoint, format!("//user@{address}/share"));
+                let source = match spec.protocol {
+                    crate::config::Protocol::Smb => crate::mountcmd::smb_source(
+                        spec.username.as_deref(),
+                        None,
+                        &address,
+                        spec.share.as_deref().unwrap(),
+                    ),
+                    crate::config::Protocol::Nfs => {
+                        format!("{address}:{}", spec.export.as_deref().unwrap())
+                    }
+                };
+                st.mounted.insert(mountpoint, source);
                 Ok(())
             })
         }

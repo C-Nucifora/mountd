@@ -168,18 +168,25 @@ impl Engine {
             .context("mount operation already in flight")?;
         let lease: OperationLease = Arc::new((claim, lifecycle));
 
-        // Accepting a new mount request ends the earlier manual unmount intent.
-        self.runtime
-            .lock()
-            .await
-            .entry(name.to_string())
-            .or_default()
-            .user_suppressed = false;
-
-        let mountpoint = self.mountpoint_of(&spec);
-        if crate::mtab::find_by_mountpoint(&self.ops.list_mounts()?, &mountpoint).is_some() {
-            // Nothing to do, and attempting anyway would stack a second mount
-            // or fail confusingly after a pointless Keychain read.
+        // Once accepted, a mount request supersedes manual suppression even
+        // if enumeration, a probe or credential lookup subsequently fails.
+        {
+            let mut rt = self.runtime.lock().await;
+            let entry = rt.entry(name.to_string()).or_default();
+            entry.user_suppressed = false;
+            entry.clear_backoff();
+        }
+        let entries = self.ops.list_mounts()?;
+        if let Some(volume) = self.current_volume(&spec, &entries)? {
+            let via = volume
+                .configured_address(&spec)
+                .context("unexpected volume")?;
+            self.runtime
+                .lock()
+                .await
+                .entry(name.to_string())
+                .or_default()
+                .note_mounted(via);
             return Ok(());
         }
 
@@ -227,22 +234,62 @@ impl Engine {
         let lease: OperationLease = Arc::new((claim, lifecycle));
 
         anyhow::ensure!(!self.stopping.load(Ordering::SeqCst), "daemon is stopping");
-        // A user asking for an unmount may force: they are present and can
-        // see what breaks, unlike the reconciler acting on a stale sample.
-        self.ops
-            .unmount(self.mountpoint_of(&spec), true, lease.clone())
-            .await?;
+        anyhow::ensure!(!self.sleeping.load(Ordering::SeqCst), "system is sleeping");
+        let entries = self.ops.list_mounts()?;
+        if let Some(volume) = self.current_volume(&spec, &entries)? {
+            self.ops
+                .unmount_entry(volume.clone(), true, lease.clone())
+                .await?;
+        }
 
         let when_held = self.eval_ctx().await.when_holds(&spec.when);
         let mut rt = self.runtime.lock().await;
         let entry = rt.entry(name.to_string()).or_default();
-        entry.mounted_via = None;
-        entry.health_failures = 0;
+        entry.reset_evidence();
+        entry.clear_backoff();
+        entry.last_error = None;
         // Remember the user's intent: without this the next pass, up to a poll
         // interval away, simply mounts it straight back.
         entry.user_suppressed = true;
         entry.when_held = when_held;
         entry.state = MountState::Unmounted { manual: true };
+        Ok(())
+    }
+
+    fn current_volume<'a>(
+        &self,
+        spec: &MountSpec,
+        entries: &'a [MountEntry],
+    ) -> Result<Option<&'a MountEntry>> {
+        let path = self.mountpoint_of(spec);
+        let volume = crate::mtab::unique_mount(entries, &path)?;
+        if let Some(entry) = volume {
+            anyhow::ensure!(
+                entry.configured_address(spec).is_some(),
+                "a different volume occupies {path}"
+            );
+        }
+        Ok(volume)
+    }
+
+    async fn detach(&self, spec: &MountSpec, force: bool, lease: &OperationLease) -> Result<()> {
+        let entries = self.ops.list_mounts()?;
+        if let Some(entry) = self.current_volume(spec, &entries)? {
+            let rt = self.runtime.lock().await;
+            let via = rt.get(&spec.name).and_then(|e| e.mounted_via.as_deref());
+            anyhow::ensure!(
+                via == entry.configured_address(spec),
+                "mounted endpoint changed"
+            );
+            drop(rt);
+            anyhow::ensure!(
+                !self.stopping.load(Ordering::SeqCst) && !self.sleeping.load(Ordering::SeqCst),
+                "daemon is sleeping or stopping"
+            );
+            self.ops
+                .unmount_entry(entry.clone(), force, lease.clone())
+                .await?;
+        }
         Ok(())
     }
 
@@ -382,6 +429,7 @@ impl Engine {
             Err(error) => {
                 let mut rt = self.runtime.lock().await;
                 let entry = rt.entry(spec.name.clone()).or_default();
+                entry.reset_evidence();
                 entry.last_error = Some(format!("cannot enumerate mounts: {error}"));
                 entry.state = MountState::Error { retry_secs: 0 };
                 return;
@@ -400,9 +448,19 @@ impl Engine {
         settling: bool,
         lease: &OperationLease,
     ) {
-        let mountpoint = self.mountpoint_of(spec);
-        let entry_now = crate::mtab::find_by_mountpoint(entries, &mountpoint);
+        let entry_now = match self.current_volume(spec, entries) {
+            Ok(entry) => entry,
+            Err(error) => {
+                let mut rt = self.runtime.lock().await;
+                let entry = rt.entry(spec.name.clone()).or_default();
+                entry.reset_evidence();
+                entry.last_error = Some(error.to_string());
+                entry.state = MountState::Error { retry_secs: 0 };
+                return;
+            }
+        };
         let mounted = entry_now.is_some();
+        let via = entry_now.and_then(|m| m.configured_address(spec));
         let should = ctx.when_holds(&spec.when);
         let world = ctx.fingerprint();
 
@@ -413,37 +471,25 @@ impl Engine {
 
             // A false -> true edge on `when` means the world moved; an earlier
             // manual unmount and any backoff no longer describe the situation.
-            if should && !e.when_held {
+            if !settling && should && !e.when_held {
                 e.user_suppressed = false;
                 e.clear_backoff();
             }
-            e.when_held = should;
+            if !settling {
+                e.when_held = should;
+            }
 
-            if should {
+            if via != e.mounted_via.as_deref() {
+                e.reset_evidence();
+                e.mounted_via = via.map(str::to_owned);
+            }
+            if should || settling || !mounted {
                 e.gone_since = None;
             } else if e.gone_since.is_none() {
                 e.gone_since = Some(Instant::now());
             }
-
-            // The backoff was earned under a different world; discard it.
             if e.backoff_key.is_some_and(|k| k != world) {
                 e.clear_backoff();
-            }
-
-            if !mounted {
-                e.health_failures = 0;
-                if !matches!(e.state, MountState::Unmounted { manual: true }) {
-                    e.mounted_via = None;
-                }
-            } else {
-                let via = entry_now.and_then(|m| crate::mtab::source_address(&m.from));
-                if e.mounted_via != via {
-                    e.health_failures = 0;
-                    e.last_health_check = None;
-                    e.migrate_target = None;
-                    e.migrate_streak = 0;
-                    e.mounted_via = via;
-                }
             }
 
             let retry_due = e.next_retry_at.is_none_or(|at| Instant::now() >= at);
@@ -531,7 +577,13 @@ impl Engine {
         }
 
         let crate::config::Probe::Tcp(port) = spec.effective_probe();
-        let timeout = Duration::from_millis(defaults.probe_timeout_ms);
+        let timeout = Duration::from_millis(
+            spec.endpoints
+                .iter()
+                .find(|ep| ep.address == address)
+                .and_then(|ep| ep.probe_timeout_ms)
+                .unwrap_or(defaults.probe_timeout_ms),
+        );
         let up = self.ops.probe(address.to_string(), port, timeout).await;
 
         let mut rt = self.runtime.lock().await;
@@ -658,14 +710,11 @@ impl Engine {
 
     async fn do_policy_unmount(&self, spec: &MountSpec, force: bool, lease: &OperationLease) {
         info!(mount = %spec.name, force, "conditions gone, unmounting");
-        let mountpoint = self.mountpoint_of(spec);
-        match self.ops.unmount(mountpoint, force, lease.clone()).await {
+        match self.detach(spec, force, lease).await {
             Ok(()) => {
                 let mut rt = self.runtime.lock().await;
                 let e = rt.entry(spec.name.clone()).or_default();
-                e.mounted_via = None;
-                e.gone_since = None;
-                e.health_failures = 0;
+                e.reset_evidence();
                 e.state = MountState::UnmountedConditionsGone;
                 e.last_error = None;
             }
@@ -697,22 +746,23 @@ impl Engine {
 
         // Forcing is right here and only here: the probe has failed repeatedly,
         // so the server is gone and a polite unmount would just hang.
-        let mountpoint = self.mountpoint_of(spec);
-        if self.stopping.load(Ordering::SeqCst) || self.sleeping.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Err(e) = self.ops.unmount(mountpoint, true, lease.clone()).await {
+        if let Err(e) = self.detach(spec, true, lease).await {
             warn!(mount = %spec.name, error = %e, "could not unmount the dead share");
             let mut rt = self.runtime.lock().await;
-            rt.entry(spec.name.clone()).or_default().last_error = Some(e.to_string());
+            let entry = rt.entry(spec.name.clone()).or_default();
+            entry.last_error = Some(e.to_string());
+            entry.last_health_check = None;
+            entry.state = MountState::Suspect {
+                via: via.unwrap_or_default(),
+                failures: entry.health_failures,
+            };
             return;
         }
 
         {
             let mut rt = self.runtime.lock().await;
             let e = rt.entry(spec.name.clone()).or_default();
-            e.health_failures = 0;
-            e.mounted_via = None;
+            e.reset_evidence();
         }
 
         self.do_attempt(spec, ctx, defaults, ctx.fingerprint(), lease)
@@ -745,11 +795,7 @@ impl Engine {
         )
         .await;
 
-        let mountpoint = self.mountpoint_of(spec);
-        if self.stopping.load(Ordering::SeqCst) || self.sleeping.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Err(e) = self.ops.unmount(mountpoint, false, lease.clone()).await {
+        if let Err(e) = self.detach(spec, false, lease).await {
             info!(mount = %spec.name, error = %e, "share is busy; staying put");
             self.reset_migration(spec).await;
             self.set_kept_state(spec, Some(from)).await;
@@ -959,7 +1005,12 @@ impl Engine {
             cfg.mount(n)
                 .with_context(|| format!("no mount named `{n}`"))?;
         }
-        let ctx = self.eval_ctx().await;
+        let deps_up = self.ops.check_deps(cfg.clone()).await;
+        let snapshot = self.ops.network_snapshot().await;
+        let ctx = EvalCtx {
+            matched_networks: snapshot.matched_networks(&cfg),
+            deps_up,
+        };
         let entries = self.ops.list_mounts()?;
         let settling = self.is_settling().await;
         let mut out = Vec::new();
@@ -969,8 +1020,18 @@ impl Engine {
             .iter()
             .filter(|m| name.is_none_or(|n| m.name == n))
         {
-            let mountpoint = self.mountpoint_of(spec);
-            let mounted = crate::mtab::find_by_mountpoint(&entries, &mountpoint).is_some();
+            let volume = match self.current_volume(spec, &entries) {
+                Ok(volume) => volume,
+                Err(error) => {
+                    let mut ex = reconcile::explain(spec, &ctx, &MountView::default());
+                    ex.decision = "Blocked".into();
+                    ex.state = format!("error ({error:#})");
+                    out.push(ex);
+                    continue;
+                }
+            };
+            let mounted = volume.is_some();
+            let via = volume.and_then(|entry| entry.configured_address(spec));
             let rt = {
                 let runtime = self.runtime.lock().await;
                 runtime.get(&spec.name).cloned().unwrap_or_default()
@@ -987,13 +1048,21 @@ impl Engine {
 
             let mut ex = reconcile::explain(spec, &ctx, &view);
             ex.state = rt.state.to_string();
-            let cands = reconcile::candidates(spec, &ctx, cfg.defaults.probe_timeout_ms);
-            for c in &cands {
-                let up = self.ops.probe(c.address.clone(), c.port, c.timeout).await;
-                if let Some(ep) = ex.endpoints.get_mut(c.index) {
-                    ep.reachable = Some(up);
-                    ep.current = rt.mounted_via.as_deref() == Some(c.address.as_str());
-                }
+            for ep in &mut ex.endpoints {
+                ep.current = via == Some(ep.address.as_str());
+            }
+            let mut probes = tokio::task::JoinSet::new();
+            for c in reconcile::candidates(spec, &ctx, cfg.defaults.probe_timeout_ms) {
+                let ops = self.ops.clone();
+                let activity = crate::mountcmd::CommandActivity::begin();
+                probes.spawn(async move {
+                    let _activity = activity;
+                    (c.index, ops.probe(c.address, c.port, c.timeout).await)
+                });
+            }
+            while let Some(result) = probes.join_next().await {
+                let (index, up) = result?;
+                ex.endpoints[index].reachable = Some(up);
             }
             out.push(ex);
         }
@@ -1021,19 +1090,25 @@ impl Engine {
             };
             let mut tasks = tokio::task::JoinSet::new();
             for spec in cfg.mounts {
-                let mountpoint = self.mountpoint_of(&spec);
-                if !spec.policy.unmount_before_sleep
-                    || crate::mtab::find_by_mountpoint(&entries, &mountpoint).is_none()
-                {
+                if !spec.policy.unmount_before_sleep {
                     continue;
                 }
+                let volume = match self.current_volume(&spec, &entries) {
+                    Ok(Some(entry)) => entry.clone(),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        warn!(mount = %spec.name, %error, "skipping pre-sleep unmount");
+                        continue;
+                    }
+                };
                 let ops = self.ops.clone();
                 let Some(claim) = self.claim(&spec.name).await else {
                     continue;
                 };
                 let lease: OperationLease = Arc::new((claim, lifecycle.clone()));
-                tasks
-                    .spawn(async move { (spec.name, ops.unmount(mountpoint, false, lease).await) });
+                tasks.spawn(
+                    async move { (spec.name, ops.unmount_entry(volume, false, lease).await) },
+                );
             }
             while let Some(result) = tasks.join_next().await {
                 if let Ok((name, result)) = result {
@@ -1041,8 +1116,7 @@ impl Engine {
                         Ok(()) => {
                             let mut rt = self.runtime.lock().await;
                             let entry = rt.entry(name).or_default();
-                            entry.mounted_via = None;
-                            entry.health_failures = 0;
+                            entry.reset_evidence();
                             entry.state = MountState::Unmounted { manual: false };
                         }
                         Err(e) => warn!(mount = %name, error = %e, "pre-sleep unmount failed"),
@@ -1100,7 +1174,12 @@ impl Engine {
                     let _ = ack.send(());
                 }
                 Some(Some(power::PowerEvent::DidWake)) => self.note_wake(settle).await,
-                Some(None) => power = None,
+                Some(None) => {
+                    power = None;
+                    if self.sleeping.load(Ordering::SeqCst) {
+                        self.note_wake(settle).await;
+                    }
+                }
                 None => {}
             }
             if wake_gap(

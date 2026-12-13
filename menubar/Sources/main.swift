@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   var menuIsOpen = false
   var pendingRebuild = false
   var refreshing = false
+  var refreshPending = false
   var revealing = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -113,11 +114,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   func refresh() {
-    guard !refreshing else { return }
+    guard !refreshing else {
+      refreshPending = true
+      return
+    }
     refreshing = true
     runMountctl(["status", "--json"]) { [weak self] data, error in
       guard let self else { return }
       self.refreshing = false
+      defer {
+        if self.refreshPending {
+          self.refreshPending = false
+          self.refresh()
+        }
+      }
       let newStatuses: [MountStatus]
       let newError: String?
       if let data, let parsed = try? JSONDecoder().decode([MountStatus].self, from: data) {
@@ -146,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   func action(_ args: [String]) {
-    runMountctl(args) { [weak self] _, error in
+    runMountctl(args, timeout: 120) { [weak self] _, error in
       if let error {
         let alert = NSAlert()
         alert.messageText = "mountd"
@@ -165,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   func setIcon(symbol: String, description: String) {
     let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+      ?? NSImage(systemSymbolName: "externaldrive", accessibilityDescription: description)
     image?.isTemplate = true
     statusItem.button?.image = image
     statusItem.button?.setAccessibilityLabel(description)
@@ -217,7 +228,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       item.setAccessibilityLabel("\(s.name): \(s.state)")
       let sub = NSMenu()
       let mounted = s.kind == "mounted" || s.kind == "suspect"
-      if mounted {
+      if s.kind == "migrating" || s.kind == "recovering" {
+        sub.addItem(disabled("Operation in progress"))
+      } else if mounted {
         sub.addItem(
           closureItem("Reveal in Finder") { [weak self] in
             self?.reveal(s)
@@ -270,7 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard !revealing else { return }
     revealing = true
     let path = expandTilde(status.mountpoint)
-    DispatchQueue.global(qos: .userInitiated).async {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
       DispatchQueue.main.async { [weak self] in
         self?.revealing = false

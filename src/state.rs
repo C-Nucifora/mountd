@@ -98,6 +98,7 @@ impl std::fmt::Display for MountState {
             }
             MountState::Unmounted { manual: false } => write!(f, "unmounted"),
             MountState::UnmountedConditionsGone => write!(f, "unmounted (conditions gone)"),
+            MountState::Error { retry_secs: 0 } => write!(f, "error"),
             MountState::Error { retry_secs } => write!(f, "error (retry in {retry_secs}s)"),
         }
     }
@@ -146,9 +147,16 @@ pub struct MountRuntime {
 }
 
 impl MountRuntime {
-    /// Forget any scheduled retry. Used when the world changes underneath a
-    /// backoff, and on wake, where the monotonic deadline no longer means
-    /// anything useful.
+    /// Discard observations that belong to a previous volume.
+    pub fn reset_evidence(&mut self) {
+        self.mounted_via = None;
+        self.last_health_check = None;
+        self.health_failures = 0;
+        self.gone_since = None;
+        self.migrate_target = None;
+        self.migrate_streak = 0;
+    }
+
     pub fn clear_backoff(&mut self) {
         self.backoff = None;
         self.next_retry_at = None;
@@ -157,15 +165,12 @@ impl MountRuntime {
 
     /// Record a successful mount.
     pub fn note_mounted(&mut self, address: &str) {
+        self.reset_evidence();
         self.mounted_via = Some(address.to_string());
         self.state = MountState::Mounted {
             via: address.to_string(),
         };
         self.last_error = None;
-        self.gone_since = None;
-        self.health_failures = 0;
-        self.migrate_streak = 0;
-        self.migrate_target = None;
         self.user_suppressed = false;
         self.clear_backoff();
     }

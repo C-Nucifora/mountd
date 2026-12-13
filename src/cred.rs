@@ -167,7 +167,7 @@ async fn fetch_inner(
     // Only `-g` distinguishes it from a password that merely looks like hex
     // ("deadbeef"), so pay for that second call in the rare ambiguous case.
     if looks_like_hex(&raw) {
-        match disambiguate_hex(program, server, account, keychain, deadline, lease).await {
+        match disambiguate_hex(program, server, account, keychain, deadline, lease, &raw).await {
             Ok(Some(decoded)) => return FetchOutcome::Found(decoded),
             Ok(None) => {}
             Err(outcome) => return outcome,
@@ -204,6 +204,7 @@ async fn disambiguate_hex(
     keychain: Option<&Path>,
     deadline: tokio::time::Instant,
     lease: OperationLease,
+    raw: &str,
 ) -> Result<Option<String>, FetchOutcome> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
@@ -233,8 +234,23 @@ async fn disambiguate_hex(
         ));
     }
     // Never include this output in diagnostics: it contains the password.
-    parse_password_metadata(&String::from_utf8_lossy(&out.stderr))
-        .map_err(|reason| FetchOutcome::Failed(reason.into()))
+    let metadata = String::from_utf8_lossy(&out.stderr);
+    let decoded =
+        parse_password_metadata(&metadata).map_err(|reason| FetchOutcome::Failed(reason.into()))?;
+    // The item may have changed between the two reads. Require both
+    // representations to describe the same bytes before using either.
+    let consistent = match &decoded {
+        Some(value) => decode_hex(raw).as_ref() == Some(value),
+        None => metadata.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("password:")
+                .is_some_and(|s| s.trim() == format!("\"{raw}\""))
+        }),
+    };
+    if !consistent {
+        return Err(FetchOutcome::Failed("Keychain reads disagree".into()));
+    }
+    Ok(decoded)
 }
 
 fn command_failure(error: anyhow::Error) -> FetchOutcome {

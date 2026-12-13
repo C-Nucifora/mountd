@@ -128,6 +128,11 @@ Semantics:
 - `sleep_unmount_budget_secs` accepts 0 through 20 seconds. The power callback
   has a separate 25-second ceiling and waits for the engine's completion signal,
   so reloading the cleanup budget cannot leave a stale callback timeout.
+- When a path is occupied, mountd checks the filesystem type, server and
+  share or export against the config. It leaves a different or stacked
+  volume alone and reports the conflict in `status` and `explain`. Use the
+  server spelling macOS reports. A DNS alias and its IP address count as
+  different servers unless both appear in the endpoint list.
 - `mountctl reload` re-validates before swapping: a bad file is reported and
   the running config is kept. Removing a mount from the config drops the
   daemon's state for it but leaves any existing volume mounted — the config
@@ -252,7 +257,13 @@ runtime alive until its owned command cleanup finishes.
 
 ### IPC protocol
 
-One newline-delimited JSON request per connection, one JSON response back.
+Both peers check that they run as the same user. A second daemon exits
+before it can replace the control socket or start managing mounts.
+
+Send one newline-terminated JSON request per connection. The daemon returns
+one newline-terminated JSON response. The 10-second socket timeout applies
+to reading and writing. A command can continue after a client disconnects.
+If the client times out, check `mountctl status` before retrying.
 Requests are tagged by `cmd`; anything else gets `{"ok":false,"error":…}`.
 
 ```sh
